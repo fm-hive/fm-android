@@ -75,11 +75,20 @@ data class NetworkSettingsCallbacks(
     val onSave: () -> Unit = {},
 )
 
-/** Multi-device mailbox refill controls (#56), grouped for FmRoot. */
+/** Multi-device mailbox refill controls (#56, #391), grouped for FmRoot. */
 data class ClientSyncCallbacks(
     val state: ClientRefillUi = ClientRefillUi(),
     val onStart: () -> Unit = {},
     val onCancel: () -> Unit = {},
+    /** The user pressed Respond on an incoming request. */
+    val onRespond: (String) -> Unit = {},
+    /** The user dismissed an incoming request. */
+    val onDismiss: (String) -> Unit = {},
+    /** Opens the client synchronize container browser (#394). */
+    val onContainers: () -> Unit = {},
+    val onCloseContainers: () -> Unit = {},
+    val onRefreshContainers: () -> Unit = {},
+    val onDeleteContainer: (String) -> Unit = {},
 )
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -574,6 +583,9 @@ internal fun ExportPasswordDialog(
     )
 }
 
+private fun shortClient(id: String): String =
+    if (id.length > 8) id.take(8) + "…" else id
+
 @Composable
 private fun ClientSyncCard(callbacks: ClientSyncCallbacks) {
     val state = callbacks.state
@@ -591,6 +603,57 @@ private fun ClientSyncCard(callbacks: ClientSyncCallbacks) {
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+
+            // Incoming requests are never answered automatically: the user
+            // presses Respond on exactly one device (#391).
+            if (state.pending.isNotEmpty()) {
+                Text(
+                    text = stringResource(R.string.client_refill_pending_title),
+                    style = MaterialTheme.typography.labelLarge,
+                )
+                state.pending.forEach { pending ->
+                    Column(
+                        Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Text(
+                            text = stringResource(
+                                R.string.client_refill_pending_from,
+                                shortClient(pending.from),
+                            ),
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(
+                                onClick = { callbacks.onRespond(pending.requestId) },
+                                enabled = state.responding.isEmpty(),
+                            ) {
+                                Text(
+                                    if (state.responding == pending.requestId) {
+                                        stringResource(R.string.client_refill_sending)
+                                    } else {
+                                        stringResource(R.string.client_refill_respond)
+                                    },
+                                )
+                            }
+                            TextButton(
+                                onClick = { callbacks.onDismiss(pending.requestId) },
+                                enabled = state.responding.isEmpty(),
+                            ) {
+                                Text(stringResource(R.string.client_refill_dismiss))
+                            }
+                        }
+                    }
+                }
+                if (state.error == "respond") {
+                    Text(
+                        text = stringResource(R.string.client_refill_respond_error),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+            }
+
             val status = when (state.status) {
                 ClientRefillStatus.Waiting -> stringResource(
                     R.string.client_refill_waiting,
@@ -599,8 +662,7 @@ private fun ClientSyncCard(callbacks: ClientSyncCallbacks) {
                 ClientRefillStatus.Receiving -> stringResource(
                     R.string.client_refill_progress,
                     state.messages,
-                    state.done,
-                    state.expected,
+                    shortClient(state.servedBy),
                 )
                 ClientRefillStatus.Done -> stringResource(
                     R.string.client_refill_done,
@@ -609,8 +671,7 @@ private fun ClientSyncCard(callbacks: ClientSyncCallbacks) {
                 ClientRefillStatus.Partial -> stringResource(
                     R.string.client_refill_partial,
                     state.messages,
-                    state.done,
-                    state.expected,
+                    shortClient(state.servedBy),
                 )
                 ClientRefillStatus.NoClients -> stringResource(R.string.client_refill_no_clients)
                 ClientRefillStatus.Error -> when (state.error) {
@@ -644,6 +705,12 @@ private fun ClientSyncCard(callbacks: ClientSyncCallbacks) {
                 ) {
                     Text(stringResource(R.string.client_refill_start))
                 }
+            }
+            OutlinedButton(
+                onClick = callbacks.onContainers,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text(stringResource(R.string.client_containers_open))
             }
         }
     }

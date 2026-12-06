@@ -1,7 +1,12 @@
 package lan.fmnode.android.network
 
 import androidx.room.withTransaction
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
@@ -17,6 +22,7 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import lan.fmnode.android.crypto.CryptoService
@@ -48,6 +54,15 @@ class NetworkSession(
     var profile: ProfileEntity = profile
         private set
 
+    /**
+     * Refreshes the cached policy payload. A keys import creates the profile
+     * without one, but policy parameters (max_message_size) are required for
+     * client-sync splitting (#391).
+     */
+    fun applyPolicyJson(policyJson: String) {
+        profile = profile.copy(policyJson = policyJson)
+    }
+
     val publicKey: ByteArray = CryptoService.publicKeyFromSeed(seed)
     private val x25519Private: ByteArray = CryptoService.x25519PrivateKeyFromSeed(seed)
     private val x25519Public: ByteArray = CryptoService.x25519PublicKeyFromEd25519(publicKey)
@@ -59,27 +74,62 @@ class NetworkSession(
     /** Encrypted client-sync append entries waiting for the next request. */
     private val pendingClientAppends = mutableListOf<Pair<String, String>>()
     private var clientAppendsLoaded = false
+    // Entries loaded from the pre-versioning queue were encrypted before part
+    // splitting existed and may exceed the policy max_message_size (#391).
+    private var clientAppendsLegacy = false
 
     private data class ActiveRefill(
         val requestId: String,
         val container: String,
         val expected: MutableSet<String>,
         val done: MutableSet<String>,
+        var servedBy: String,
         var messages: Int,
         val startedAt: Long,
+    )
+
+    private data class PendingRefill(
+        val requestId: String,
+        val from: String,
+        val container: String,
+        val createdAt: Long,
+        val receivedAt: Long,
+    )
+
+    private data class RefillDrain(
+        val container: String,
+        val until: Long,
     )
 
     private var activeRefill: ActiveRefill? = null
     private var refillLoaded = false
     private val servedRefillIds = mutableSetOf<String>()
+    private val pendingRefills = mutableListOf<PendingRefill>()
+    private var drainingRefill: RefillDrain? = null
+    private var respondingRefillId = ""
+    private var lastRefillResult: ClientRefillUi? = null
+    private var clientRefillError = ""
     private val _clientRefill = MutableStateFlow(ClientRefillUi())
     val clientRefill: StateFlow<ClientRefillUi> = _clientRefill.asStateFlow()
+
+    private data class PartBuffer(
+        val total: Int,
+        val parts: MutableMap<Int, String>,
+        val ids: MutableSet<Long>,
+        val createdAt: Long,
+    )
+
+    private val partBuffers = mutableMapOf<String, PartBuffer>()
+    /** Ops waiting for profile policy max_message_size; never guess a limit. */
+    private val pendingPolicyOps = mutableListOf<Pair<String, JsonObject>>()
     /**
      * One sync at a time: the 30-second loop and the Refresh button used to
      * start concurrent send_receive requests, which is especially bad on a
      * slow VPN link (#50).
      */
     private val syncMutex = Mutex()
+    /** Runs the delayed cleanup of shared refill-control entries. */
+    private val refillScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
 
     /** Daily rate-limit usage of this address, returned by the node. */
     var rateLimitUsage: Map<String, RateLimitUsage> = emptyMap()
@@ -365,6 +415,7 @@ class NetworkSession(
 
         val ownContainer = CLIENT_CONTAINER_PREFIX + clientId()
         ensureClientRefillLoaded()
+        flushPendingPolicyOps()
         val refillRead = refillReadSpec()
         // These ids are ACKed by this request. They must be forgotten only after
         // the node accepted the request; otherwise the same ids are sent on
@@ -397,6 +448,7 @@ class NetworkSession(
                 "client_sync_read",
                 buildJsonArray {
                     add(JsonPrimitive(CLIENT_LIST_CONTAINER))
+                    add(JsonPrimitive(CLIENT_REFILL_CONTROL_CONTAINER))
                     add(JsonPrimitive(ownContainer))
                     refillRead?.let { name ->
                         add(buildJsonObject {
@@ -459,7 +511,7 @@ class NetworkSession(
         val acknowledged = storeDeliveredIds(obj["local_packet_ids"] as? JsonArray)
         clientSyncEnabled = (obj["client_synchronize"] as? JsonPrimitive)?.content == "true"
         if (clientSyncEnabled) {
-            processClientContainers(obj["client_container_entries"] as? JsonArray, incoming)
+            processClientContainers(obj["client_container_entries"] as? JsonArray, incoming, refillRead)
         }
         // A key delivered in this very response may unblock queued netmail, so
         // the outbox is flushed again after the incoming messages are stored.
@@ -1187,7 +1239,44 @@ class NetworkSession(
      * [appendOpsToClients] and one batched request.
      */
     private suspend fun appendContainer(name: String, op: JsonObject) {
-        appendContainers(listOf(name to encryptClientPayload(op)))
+        val max = maxMessageSize()
+        if (max == null) {
+            // The policy is the source of truth. Do not guess 1 MiB; retry
+            // after the policy is refreshed.
+            pendingPolicyOps += name to op
+            return
+        }
+        appendContainers(
+            ClientSyncParts.split(op, max).map { part ->
+                name to encryptClientPayload(part)
+            },
+        )
+    }
+
+    /** Policy max_message_size; null means the policy is not available yet. */
+    private fun maxMessageSize(): Int? {
+        val root = runCatching {
+            json.parseToJsonElement(profile.policyJson).jsonObject
+        }.getOrNull() ?: return null
+        val params = (root["policy"] as? JsonObject)?.get("parameters") as? JsonObject
+            ?: root["parameters"] as? JsonObject
+        return (params?.get("max_message_size") as? JsonPrimitive)
+            ?.content?.toIntOrNull()?.takeIf { it > 0 }
+    }
+
+    /** Flushes ops that were waiting for the policy max_message_size. */
+    private suspend fun flushPendingPolicyOps() {
+        if (pendingPolicyOps.isEmpty()) return
+        val max = maxMessageSize() ?: return
+        val pending = pendingPolicyOps.toList()
+        pendingPolicyOps.clear()
+        for ((name, op) in pending) {
+            appendContainers(
+                ClientSyncParts.split(op, max).map { part ->
+                    name to encryptClientPayload(part)
+                },
+            )
+        }
     }
 
     /** Queues already encrypted payloads for the next batched append. */
@@ -1204,6 +1293,7 @@ class NetworkSession(
      * On failure the queue is kept for the next poll.
      */
     private suspend fun flushClientAppends() {
+        if (!prepareClientAppends()) return
         ensureClientAppendsLoaded()
         val entries = synchronized(pendingClientAppends) {
             if (pendingClientAppends.isEmpty()) return
@@ -1262,12 +1352,44 @@ class NetworkSession(
         }
     }
 
+    // --------------------------------------------- client containers (#394)
+
+    /** Containers of this address with entry counts and sizes. */
+    suspend fun clientContainers(): List<ClientContainerUi> {
+        val request = buildJsonObject { put("action", "containers") }
+        val response = api.post("client_synchronize", request.toString(), auth) as? JsonObject
+            ?: return emptyList()
+        val containers = response["containers"] as? JsonArray ?: return emptyList()
+        return containers.mapNotNull { element ->
+            val obj = element as? JsonObject ?: return@mapNotNull null
+            ClientContainerUi(
+                name = obj.string("name") ?: return@mapNotNull null,
+                entries = obj.long("entries") ?: 0,
+                bytes = obj.long("bytes") ?: 0,
+                oldest = obj.string("oldest").orEmpty(),
+                newest = obj.string("newest").orEmpty(),
+            )
+        }.sortedBy { it.name }
+    }
+
+    /** Deletes every entry of one container; returns the deleted count. */
+    suspend fun clearClientContainer(name: String): Long {
+        if (name.isBlank()) return 0
+        val request = buildJsonObject {
+            put("action", "clear")
+            put("name", name)
+        }
+        val response = api.post("client_synchronize", request.toString(), auth) as? JsonObject
+            ?: return 0
+        return response.long("deleted") ?: 0
+    }
+
     // ------------------------------------------------- client refill (#56)
 
     /**
      * Asks every other client of this address for its complete local mailbox.
-     * The requester owns a one-time `refill_client_<me>` container; responders
-     * write chunks there and the normal client-sync poll imports them.
+     * The requester owns a one-time `refill_client_<me>` container; a responder
+     * writes chunks there only after the user presses Respond (#391).
      */
     suspend fun startClientRefill(): ClientRefillUi {
         ensureClientRefillLoaded()
@@ -1275,16 +1397,17 @@ class NetworkSession(
             runCatching { sync() }
         }
         if (!clientSyncEnabled) {
-            _clientRefill.value = ClientRefillUi(
-                status = ClientRefillStatus.Error,
-                error = "disabled",
-            )
+            clientRefillError = "disabled"
+            lastRefillResult = ClientRefillUi(status = ClientRefillStatus.Error)
+            publishClientRefill()
             return _clientRefill.value
         }
         val me = clientId()
         val others = knownClients.filter { it.isNotBlank() && it != me }.toSet()
         if (others.isEmpty()) {
-            _clientRefill.value = ClientRefillUi(status = ClientRefillStatus.NoClients)
+            lastRefillResult = ClientRefillUi(status = ClientRefillStatus.NoClients)
+            clientRefillError = ""
+            publishClientRefill()
             return _clientRefill.value
         }
         if (activeRefill != null) return _clientRefill.value
@@ -1295,40 +1418,147 @@ class NetworkSession(
             container = REFILL_CONTAINER_PREFIX + me,
             expected = others.toMutableSet(),
             done = mutableSetOf(),
+            servedBy = "",
             messages = 0,
             startedAt = System.currentTimeMillis(),
         )
         activeRefill = refill
+        lastRefillResult = null
+        clientRefillError = ""
         persistActiveRefill()
-        _clientRefill.value = ClientRefillUi(
-            status = ClientRefillStatus.Waiting,
-            expected = refill.expected.size,
-            done = 0,
-            messages = 0,
-        )
-        appendToClients(
-            others,
-            buildJsonObject {
-                put("op", "refillRequest")
-                put("requestId", requestId)
-                put("from", me)
-                put("container", refill.container)
-                put("createdAt", System.currentTimeMillis())
-            },
-        )
-        // Send the request now; if the node is offline the queue stays for the
-        // next poll.
-        flushClientAppends()
+        publishClientRefill()
+        val op = buildJsonObject {
+            put("op", "refillRequest")
+            put("requestId", requestId)
+            put("from", me)
+            put("container", refill.container)
+            put("createdAt", System.currentTimeMillis())
+        }
+        val sent = runCatching {
+            sendClientSyncOp(CLIENT_REFILL_CONTROL_CONTAINER, op)
+        }.getOrDefault(false)
+        if (!sent) {
+            clientRefillError = "queue"
+            finishClientRefill(ClientRefillStatus.Error)
+        }
         return _clientRefill.value
     }
 
-    /** Stops waiting for answers. Leftover entries expire on the node. */
+    /** Stops waiting and tells every client to drop the request. */
     suspend fun cancelClientRefill(): ClientRefillUi {
         ensureClientRefillLoaded()
-        activeRefill = null
-        persistActiveRefill()
-        _clientRefill.value = ClientRefillUi(status = ClientRefillStatus.Idle)
+        val current = activeRefill
+        if (current != null) {
+            cancelResponders(current)
+            finishClientRefill(ClientRefillStatus.Idle)
+        } else {
+            clientRefillError = ""
+            publishClientRefill()
+        }
         return _clientRefill.value
+    }
+
+    /**
+     * Stores an incoming full-refill request and waits for the user's Respond
+     * button. It is never answered automatically (#391).
+     */
+    private suspend fun queueRefillRequest(op: JsonObject) {
+        if (!clientSyncEnabled) return
+        ensureClientRefillLoaded()
+        val requestId = op.string("requestId") ?: return
+        val from = op.string("from") ?: return
+        val me = clientId()
+        if (from == me || servedRefillIds.contains(requestId)) return
+        val container = REFILL_CONTAINER_PREFIX + from
+        if (op.string("container")?.let { it != container } == true) return
+        if (pendingRefills.any { it.requestId == requestId }) return
+        val createdAt = op.long("createdAt") ?: System.currentTimeMillis()
+        if (System.currentTimeMillis() - createdAt > REFILL_PENDING_TTL_MS) return
+        pendingRefills += PendingRefill(
+            requestId = requestId,
+            from = from,
+            container = container,
+            createdAt = createdAt,
+            receivedAt = System.currentTimeMillis(),
+        )
+        clientRefillError = ""
+        persistPendingRefills()
+        publishClientRefill()
+        AppLog.debug(
+            LogCategory.APP,
+            "client refill request",
+            "from=$from request=$requestId pending=${pendingRefills.size}",
+        )
+    }
+
+    /** Removes a pending request (user pressed Dismiss or the requester cancelled). */
+    suspend fun dismissPendingRefill(requestId: String): Boolean {
+        ensureClientRefillLoaded()
+        val removed = pendingRefills.removeAll { it.requestId == requestId }
+        if (!removed) return false
+        servedRefillIds.add(requestId)
+        saveServedRefills()
+        persistPendingRefills()
+        publishClientRefill()
+        return true
+    }
+
+    /**
+     * Sends this device's full mailbox for a pending request. Only the user's
+     * Respond button calls this; the request is marked served after success.
+     */
+    suspend fun respondToPendingRefill(requestId: String): Int {
+        ensureClientRefillLoaded()
+        if (!clientSyncEnabled || respondingRefillId.isNotEmpty()) return 0
+        val pending = pendingRefills.firstOrNull { it.requestId == requestId } ?: return 0
+        respondingRefillId = requestId
+        clientRefillError = ""
+        publishClientRefill()
+        return try {
+            val me = clientId()
+            check(sendClientSyncOp(CLIENT_REFILL_CONTROL_CONTAINER, buildJsonObject {
+                put("op", "refillServed")
+                put("requestId", pending.requestId)
+                put("from", me)
+            })) { "client sync is disabled" }
+
+            val items = collectRefillItems()
+            val chunks = buildRefillChunks(items)
+            for ((index, chunk) in chunks.withIndex()) {
+                check(sendClientSyncOp(pending.container, buildJsonObject {
+                    put("op", "refillChunk")
+                    put("requestId", pending.requestId)
+                    put("from", me)
+                    put("index", index)
+                    put("entries", buildJsonArray { chunk.forEach { add(it) } })
+                })) { "client sync is disabled" }
+            }
+            check(sendClientSyncOp(pending.container, buildJsonObject {
+                put("op", "refillDone")
+                put("requestId", pending.requestId)
+                put("from", me)
+                put("chunks", chunks.size)
+                put("messages", items.size)
+            })) { "client sync is disabled" }
+
+            servedRefillIds.add(pending.requestId)
+            saveServedRefills()
+            pendingRefills.removeAll { it.requestId == pending.requestId }
+            persistPendingRefills()
+            AppLog.info(
+                LogCategory.APP,
+                "client refill served",
+                "to=${pending.from} messages=${items.size} chunks=${chunks.size}",
+            )
+            items.size
+        } catch (e: Exception) {
+            clientRefillError = "respond"
+            AppLog.warn(LogCategory.APP, "client refill respond failed", e.message.orEmpty())
+            0
+        } finally {
+            respondingRefillId = ""
+            publishClientRefill()
+        }
     }
 
     private suspend fun ensureClientRefillLoaded() {
@@ -1358,37 +1588,93 @@ class NetworkSession(
                     done = (obj["done"] as? JsonArray)?.mapNotNull {
                         (it as? JsonPrimitive)?.content
                     }?.toMutableSet() ?: mutableSetOf(),
+                    servedBy = obj.string("servedBy").orEmpty(),
                     messages = (obj["messages"] as? JsonPrimitive)?.intOrNull ?: 0,
                     startedAt = (obj["startedAt"] as? JsonPrimitive)?.longOrNull ?: 0L,
                 )
             }
         }
+        val pendingRaw = database.metaDao().get(META_PENDING_REFILLS)
+        pendingRefills.clear()
+        if (!pendingRaw.isNullOrBlank()) {
+            runCatching {
+                (json.parseToJsonElement(pendingRaw) as? JsonArray)?.forEach { element ->
+                    val obj = element as? JsonObject ?: return@forEach
+                    val requestId = obj.string("requestId") ?: return@forEach
+                    val from = obj.string("from") ?: return@forEach
+                    val container = obj.string("container") ?: return@forEach
+                    val createdAt = obj.long("createdAt") ?: 0L
+                    if (System.currentTimeMillis() - createdAt > REFILL_PENDING_TTL_MS) return@forEach
+                    if (servedRefillIds.contains(requestId)) return@forEach
+                    if (pendingRefills.any { it.requestId == requestId }) return@forEach
+                    pendingRefills += PendingRefill(
+                        requestId = requestId,
+                        from = from,
+                        container = container,
+                        createdAt = createdAt,
+                        receivedAt = obj.long("receivedAt") ?: createdAt,
+                    )
+                }
+            }
+        }
+        persistPendingRefills()
+        val drainRaw = database.metaDao().get(META_REFILL_DRAIN)
+        drainingRefill = null
+        if (!drainRaw.isNullOrBlank()) {
+            runCatching {
+                val obj = json.parseToJsonElement(drainRaw).jsonObject
+                val container = obj.string("container")
+                val until = obj.long("until") ?: 0L
+                if (container != null && until > System.currentTimeMillis()) {
+                    drainingRefill = RefillDrain(container, until)
+                }
+            }
+        }
+        persistDrain()
         val current = activeRefill
         if (current != null && System.currentTimeMillis() - current.startedAt > REFILL_TIMEOUT_MS) {
+            cancelResponders(current)
             finishClientRefill(ClientRefillStatus.Partial)
-        } else if (current != null) {
-            _clientRefill.value = ClientRefillUi(
-                status = if (current.done.isEmpty()) {
-                    ClientRefillStatus.Waiting
-                } else {
-                    ClientRefillStatus.Receiving
-                },
-                expected = current.expected.size,
-                done = current.done.size,
-                messages = current.messages,
-            )
+        } else {
+            publishClientRefill()
         }
     }
 
-    /** Container name to read while a refill is active, or null. */
+    /** Container name to read while a refill is active or being drained. */
     private suspend fun refillReadSpec(): String? {
         ensureClientRefillLoaded()
-        val refill = activeRefill ?: return null
-        if (System.currentTimeMillis() - refill.startedAt > REFILL_TIMEOUT_MS) {
-            finishClientRefill(ClientRefillStatus.Partial)
+        val refill = activeRefill
+        if (refill != null) {
+            if (System.currentTimeMillis() - refill.startedAt > REFILL_TIMEOUT_MS) {
+                cancelResponders(refill)
+                finishClientRefill(ClientRefillStatus.Partial)
+                return drainReadSpec()
+            }
+            return refill.container
+        }
+        return drainReadSpec()
+    }
+
+    private fun drainReadSpec(): String? {
+        val drain = drainingRefill ?: return null
+        if (System.currentTimeMillis() > drain.until) {
+            drainingRefill = null
             return null
         }
-        return refill.container
+        return drain.container
+    }
+
+    /** Stop draining when the container came back empty (all chunks ACKed). */
+    private suspend fun noteRefillContainerEmpty(name: String) {
+        if (drainingRefill?.container != name) return
+        drainingRefill = null
+        persistDrain()
+    }
+
+    private fun startDrain(container: String) {
+        if (container.isBlank()) return
+        drainingRefill = RefillDrain(container, System.currentTimeMillis() + REFILL_DRAIN_MS)
+        // Persisting is best effort here; callers in suspend contexts persist it.
     }
 
     private suspend fun persistActiveRefill() {
@@ -1405,6 +1691,7 @@ class NetworkSession(
                             put("container", refill.container)
                             put("expected", buildJsonArray { refill.expected.forEach { add(JsonPrimitive(it)) } })
                             put("done", buildJsonArray { refill.done.forEach { add(JsonPrimitive(it)) } })
+                            put("servedBy", refill.servedBy)
                             put("messages", refill.messages)
                             put("startedAt", refill.startedAt)
                         }.toString(),
@@ -1414,92 +1701,245 @@ class NetworkSession(
         }
     }
 
+    private suspend fun persistPendingRefills() {
+        database.metaDao().put(
+            MetaEntity(
+                META_PENDING_REFILLS,
+                buildJsonArray {
+                    pendingRefills.forEach { pending ->
+                        add(buildJsonObject {
+                            put("requestId", pending.requestId)
+                            put("from", pending.from)
+                            put("container", pending.container)
+                            put("createdAt", pending.createdAt)
+                            put("receivedAt", pending.receivedAt)
+                        })
+                    }
+                }.toString(),
+            ),
+        )
+    }
+
+    private suspend fun persistDrain() {
+        val drain = drainingRefill
+        if (drain == null) {
+            database.metaDao().delete(META_REFILL_DRAIN)
+        } else {
+            database.metaDao().put(
+                MetaEntity(
+                    META_REFILL_DRAIN,
+                    buildJsonObject {
+                        put("container", drain.container)
+                        put("until", drain.until)
+                    }.toString(),
+                ),
+            )
+        }
+    }
+
+    private fun publishClientRefill() {
+        val current = activeRefill
+        val base = when {
+            current != null -> ClientRefillUi(
+                status = if (current.servedBy.isNotEmpty() || current.done.isNotEmpty()) {
+                    ClientRefillStatus.Receiving
+                } else {
+                    ClientRefillStatus.Waiting
+                },
+                expected = current.expected.size,
+                done = current.done.size,
+                messages = current.messages,
+                servedBy = current.servedBy,
+            )
+            lastRefillResult != null -> lastRefillResult!!
+            else -> ClientRefillUi()
+        }
+        _clientRefill.value = base.copy(
+            error = clientRefillError,
+            pending = pendingRefills.map { PendingRefillUi(it.requestId, it.from, it.createdAt) },
+            responding = respondingRefillId,
+        )
+    }
+
     private suspend fun finishClientRefill(status: ClientRefillStatus) {
         val current = activeRefill
         if (current != null) {
-            _clientRefill.value = ClientRefillUi(
+            lastRefillResult = ClientRefillUi(
                 status = status,
                 expected = current.expected.size,
                 done = current.done.size,
                 messages = current.messages,
+                servedBy = current.servedBy,
             )
+            startDrain(current.container)
+            scheduleControlCleanup(current.requestId)
         } else {
-            _clientRefill.value = ClientRefillUi(status = status)
+            lastRefillResult = (lastRefillResult ?: ClientRefillUi()).copy(status = status)
         }
         activeRefill = null
         persistActiveRefill()
+        persistDrain()
+        publishClientRefill()
     }
 
-    /** Imports `refillChunk`/`refillDone` entries read from our own container. */
-    private suspend fun applyRefillOps(entries: List<JsonObject>, ackIds: MutableList<JsonElement>) {
-        val refill = activeRefill ?: return
-        var imported = 0
-        for (entry in entries) {
-            val op = entry.string("payload")?.let { decryptClientPayload(it) }
-            if (op != null && op.string("requestId") == refill.requestId) {
-                when (op.string("op")) {
-                    "refillChunk" -> {
-                        imported += importRefillEntries(op["entries"] as? JsonArray)
+    /**
+     * Applies refill control ops from the shared container. They are read
+     * without ACK, so every client sees the same request/claim/cancel.
+     */
+    private suspend fun handleRefillControlOps(ops: List<JsonObject>) {
+        val me = clientId()
+        for (op in ops) {
+            val requestId = op.string("requestId") ?: continue
+            when (op.string("op")) {
+                "refillRequest" -> queueRefillRequest(op)
+                "refillServed" -> {
+                    val from = op.string("from").orEmpty()
+                    if (from.isBlank() || from == me) continue
+                    val refill = activeRefill
+                    if (refill != null && refill.requestId == requestId) {
+                        chooseResponder(from)
                     }
-                    "refillDone" -> op.string("from")?.let { from ->
-                        if (from in refill.expected) refill.done.add(from)
+                    // Someone else is already serving a request we also show.
+                    if (pendingRefills.any { it.requestId == requestId }) {
+                        dismissPendingRefill(requestId)
                     }
                 }
+                "refillCancel" -> {
+                    val from = op.string("from").orEmpty()
+                    val keep = op.string("keep").orEmpty()
+                    // Ignore our own cancel and the cancel addressed to us as
+                    // the chosen responder: our pending request is already
+                    // being served.
+                    if (from == me || keep == me) continue
+                    dismissPendingRefill(requestId)
+                }
             }
-            (entry["id"] as? JsonPrimitive)?.let(ackIds::add)
+        }
+    }
+
+    /** Schedule deletion of this request's shared control entries after a grace period. */
+    private fun scheduleControlCleanup(requestId: String) {
+        if (requestId.isBlank()) return
+        refillScope.launch {
+            delay(REFILL_CLEANUP_DELAY_MS)
+            cleanupControlEntries(requestId)
+        }
+    }
+
+    private suspend fun cleanupControlEntries(requestId: String) {
+        try {
+            val read = buildJsonObject {
+                put("action", "read")
+                put("name", CLIENT_REFILL_CONTROL_CONTAINER)
+            }
+            val response = api.post("client_synchronize", read.toString(), auth) as? JsonObject
+                ?: return
+            val entries = response["entries"] as? JsonArray ?: return
+            val ids = mutableListOf<Long>()
+            for (element in entries) {
+                val entry = element as? JsonObject ?: continue
+                val id = (entry["id"] as? JsonPrimitive)?.longOrNull ?: continue
+                val payload = entry.string("payload") ?: continue
+                val op = decryptClientPayload(payload) ?: continue
+                if (op.string("requestId") == requestId) ids += id
+            }
+            if (ids.isEmpty()) return
+            val delete = buildJsonObject {
+                put("action", "delete")
+                put("name", CLIENT_REFILL_CONTROL_CONTAINER)
+                put("ids", buildJsonArray { ids.forEach { add(JsonPrimitive(it)) } })
+            }
+            api.post("client_synchronize", delete.toString(), auth)
+        } catch (e: Exception) {
+            AppLog.warn(
+                LogCategory.APP,
+                "client refill control cleanup failed",
+                e.message.orEmpty(),
+            )
+        }
+    }
+
+    /** Imports `refillChunk`/`refillDone` from our container. */
+    private suspend fun applyRefillOps(ops: List<JsonObject>) {
+        val refill = activeRefill ?: return
+        var imported = 0
+        for (op in ops) {
+            if (op.string("requestId") != refill.requestId) continue
+            val from = op.string("from").orEmpty()
+            when (op.string("op")) {
+                "refillServed" -> chooseResponder(from)
+                "refillChunk" -> {
+                    if (refill.servedBy.isEmpty()) chooseResponder(from)
+                    if (from == refill.servedBy) {
+                        imported += importRefillEntries(op["entries"] as? JsonArray)
+                    }
+                }
+                "refillDone" -> {
+                    if (refill.servedBy.isEmpty()) chooseResponder(from)
+                    if (from == refill.servedBy) refill.done.add(from)
+                }
+            }
         }
         if (imported > 0) refill.messages += imported
         persistActiveRefill()
-        if (refill.done.size >= refill.expected.size) {
+        if (refill.servedBy.isNotEmpty() && refill.done.contains(refill.servedBy)) {
             finishClientRefill(ClientRefillStatus.Done)
         } else {
-            _clientRefill.value = ClientRefillUi(
-                status = if (refill.done.isEmpty()) {
-                    ClientRefillStatus.Waiting
-                } else {
-                    ClientRefillStatus.Receiving
-                },
-                expected = refill.expected.size,
-                done = refill.done.size,
-                messages = refill.messages,
-            )
+            publishClientRefill()
         }
     }
 
-    /** Responds once per request with the full local mailbox and a done marker. */
-    private suspend fun respondToRefillRequest(op: JsonObject) {
-        if (!clientSyncEnabled) return
-        val requestId = op.string("requestId") ?: return
-        val from = op.string("from") ?: return
-        val me = clientId()
-        if (from == me || servedRefillIds.contains(requestId)) return
-        val expectedContainer = REFILL_CONTAINER_PREFIX + from
-        if (op.string("container")?.let { it != expectedContainer } == true) return
-        val chunks = buildRefillChunks(collectRefillItems())
-        for ((index, chunk) in chunks.withIndex()) {
-            appendContainer(
-                expectedContainer,
-                buildJsonObject {
-                    put("op", "refillChunk")
-                    put("requestId", requestId)
-                    put("from", me)
-                    put("index", index)
-                    put("entries", buildJsonArray { chunk.forEach { add(it) } })
-                },
-            )
+    /** The first responder wins; the requester cancels the other clients. */
+    private suspend fun chooseResponder(from: String) {
+        val refill = activeRefill ?: return
+        if (from.isBlank() || refill.servedBy.isNotEmpty()) return
+        refill.servedBy = from
+        persistActiveRefill()
+        publishClientRefill()
+        cancelResponders(refill, keep = from)
+    }
+
+    /** One shared cancel entry; `keep` is the chosen responder. */
+    private suspend fun cancelResponders(refill: ActiveRefill, keep: String = "") {
+        val op = buildJsonObject {
+            put("op", "refillCancel")
+            put("requestId", refill.requestId)
+            put("from", clientId())
+            put("keep", keep)
         }
-        appendContainer(
-            expectedContainer,
-            buildJsonObject {
-                put("op", "refillDone")
-                put("requestId", requestId)
-                put("from", me)
-                put("chunks", chunks.size)
-                put("messages", chunks.sumOf { it.size })
-            },
-        )
-        servedRefillIds.add(requestId)
-        saveServedRefills()
+        runCatching { sendClientSyncOp(CLIENT_REFILL_CONTROL_CONTAINER, op) }
+    }
+
+    /**
+     * Encrypts and sends one client-sync op immediately. Used by the refill
+     * responder: a full mailbox cannot fit into the meta append queue (the
+     * SQLite cursor window is about 2 MiB).
+     */
+    private suspend fun sendClientSyncOp(name: String, op: JsonObject): Boolean {
+        if (!clientSyncEnabled) return false
+        // A refill op can be huge; never park it in the small meta queue.
+        val max = maxMessageSize() ?: return false
+        val entries = ClientSyncParts.split(op, max).map { part ->
+            name to encryptClientPayload(part)
+        }
+        for (chunk in clientAppendChunks(entries)) {
+            val data = buildJsonObject {
+                put("action", "append")
+                put(
+                    "entries",
+                    buildJsonArray {
+                        chunk.forEach { (container, payload) ->
+                            add(buildJsonObject {
+                                put("name", container)
+                                put("payload", payload)
+                            })
+                        }
+                    },
+                )
+            }
+            api.post("client_synchronize", data.toString(), auth)
+        }
+        return true
     }
 
     private suspend fun collectRefillItems(): List<JsonObject> =
@@ -1627,18 +2067,94 @@ class NetworkSession(
         }
     }
 
+    /** Adds one part and returns the completed op plus its entry ids. */
+    private fun acceptPart(
+        container: String,
+        op: JsonObject,
+        entryId: Long?,
+    ): Pair<JsonObject?, List<Long>>? {
+        val transferId = op.string("transferId") ?: return null
+        val total = (op["total"] as? JsonPrimitive)?.intOrNull ?: return null
+        val index = (op["index"] as? JsonPrimitive)?.intOrNull ?: return null
+        if (total <= 0 || index !in 0 until total) return null
+        val key = "$container:$transferId"
+        val state = partBuffers.getOrPut(key) {
+            PartBuffer(total, mutableMapOf(), mutableSetOf(), System.currentTimeMillis())
+        }
+        if (state.total != total) return null
+        state.parts[index] = op.string("data").orEmpty()
+        entryId?.let { state.ids.add(it) }
+        if (state.parts.size < total) return null
+        partBuffers.remove(key)
+        val parts = (0 until total).map { partIndex ->
+            buildJsonObject {
+                put("index", partIndex)
+                put("total", total)
+                put("data", state.parts[partIndex].orEmpty())
+            }
+        }
+        val joined = ClientSyncParts.join(parts)
+        return joined to state.ids.toList()
+    }
+
+    /**
+     * Decrypts entries and reassembles multi-part client-sync ops. Incomplete
+     * parts stay unacked so the next poll can deliver the missing chunks.
+     */
+    private fun collectClientOps(
+        entries: List<JsonObject>,
+        container: String,
+        ackIds: MutableList<JsonElement>,
+    ): List<JsonObject> {
+        val ops = mutableListOf<JsonObject>()
+        for (entry in entries) {
+            val entryId = (entry["id"] as? JsonPrimitive)?.longOrNull
+            val op = entry.string("payload")?.let { decryptClientPayload(it) }
+            if (op == null) {
+                entryId?.let { ackIds.add(JsonPrimitive(it)) }
+                continue
+            }
+            if (op.string("op") == ClientSyncParts.PART) {
+                val completed = acceptPart(container, op, entryId)
+                if (completed != null) {
+                    completed.first?.let(ops::add)
+                    completed.second.forEach { ackIds.add(JsonPrimitive(it)) }
+                }
+            } else {
+                ops += op
+                entryId?.let { ackIds.add(JsonPrimitive(it)) }
+            }
+        }
+        val now = System.currentTimeMillis()
+        val prefix = "$container:"
+        val expired = partBuffers.filterKeys { it.startsWith(prefix) }
+            .filterValues { now - it.createdAt > PART_BUFFER_TTL_MS }
+        for ((key, state) in expired) {
+            state.ids.forEach { ackIds.add(JsonPrimitive(it)) }
+            partBuffers.remove(key)
+            android.util.Log.w("NetworkSession", "client sync part timed out: $key")
+        }
+        return ops
+    }
+
     /**
      * Applies the client-sync containers returned by send_receive: rebuilds the
      * client list, consumes this client's own queue, shares history with a new
      * client and forwards freshly received messages to the other devices.
      */
-    private suspend fun processClientContainers(entries: JsonArray?, incoming: List<JsonObject>) {
+    private suspend fun processClientContainers(
+        entries: JsonArray?,
+        incoming: List<JsonObject>,
+        refillContainerName: String?,
+    ) {
         val me = clientId()
         val ownContainer = CLIENT_CONTAINER_PREFIX + me
-        val refillContainer = activeRefill?.container
+        val refillContainer = refillContainerName
         val listEntries = mutableListOf<JsonObject>()
         val ownEntries = mutableListOf<JsonObject>()
         val refillEntries = mutableListOf<JsonObject>()
+        val controlEntries = mutableListOf<JsonObject>()
+        var refillContainerSeen = false
         entries?.forEach { element ->
             val container = element as? JsonObject ?: return@forEach
             val name = container.string("name")
@@ -1646,11 +2162,17 @@ class NetworkSession(
                 CLIENT_LIST_CONTAINER -> (container["entries"] as? JsonArray)?.forEach {
                     (it as? JsonObject)?.let(listEntries::add)
                 }
+                CLIENT_REFILL_CONTROL_CONTAINER -> (container["entries"] as? JsonArray)?.forEach {
+                    (it as? JsonObject)?.let(controlEntries::add)
+                }
                 ownContainer -> (container["entries"] as? JsonArray)?.forEach {
                     (it as? JsonObject)?.let(ownEntries::add)
                 }
-                refillContainer -> (container["entries"] as? JsonArray)?.forEach {
-                    (it as? JsonObject)?.let(refillEntries::add)
+                refillContainer -> {
+                    refillContainerSeen = true
+                    (container["entries"] as? JsonArray)?.forEach {
+                        (it as? JsonObject)?.let(refillEntries::add)
+                    }
                 }
             }
         }
@@ -1696,59 +2218,68 @@ class NetworkSession(
         persistKnownClients(knownClients)
 
         val ackIds = mutableListOf<JsonElement>()
-        for (entry in ownEntries) {
-            val op = entry.string("payload")?.let { decryptClientPayload(it) }
-            if (op == null) {
-                // An entry written by another key or an old client must not
-                // block this queue forever: ACK it even though it is skipped.
-                android.util.Log.w("NetworkSession", "client sync: undecryptable entry ${entry["id"]}")
-            } else {
-                when (op.string("op")) {
-                    "message", "sent" -> (op["message"] as? JsonObject)?.let { message ->
-                        when (processIncoming(message)) {
-                            is Incoming.Stored, is Incoming.Updated, is Incoming.Error -> {}
-                            else -> {}
-                        }
+        val ownOps = collectClientOps(ownEntries, ownContainer, ackIds)
+        for (op in ownOps) {
+            when (op.string("op")) {
+                "message", "sent" -> (op["message"] as? JsonObject)?.let { message ->
+                    when (processIncoming(message)) {
+                        is Incoming.Stored, is Incoming.Updated, is Incoming.Error -> {}
+                        else -> {}
                     }
-                    "blog" -> (op["blog"] as? JsonObject)?.let { blog ->
-                        val id = blog.string("id") ?: return@let
-                        database.blogDao().upsert(
-                            BlogEntity(
-                                id = id,
-                                name = blog.string("name").orEmpty(),
-                                description = blog.string("description").orEmpty(),
-                                createdAt = blog.long("createdAt") ?: System.currentTimeMillis(),
-                                updatedAt = System.currentTimeMillis(),
-                            ),
-                        )
-                    }
-                    "blogPost" -> (op["post"] as? JsonObject)?.let { post ->
-                        val id = post.string("id") ?: return@let
-                        val blogId = post.string("blogId") ?: return@let
-                        database.blogPostDao().upsert(
-                            BlogPostEntity(
-                                id = id,
-                                blogId = blogId,
-                                title = post.string("title").orEmpty(),
-                                body = post.string("body").orEmpty(),
-                                attachmentsJson = post["attachments"]?.toString() ?: "[]",
-                                timestamp = post.long("timestamp") ?: System.currentTimeMillis(),
-                                updatedAt = System.currentTimeMillis(),
-                            ),
-                        )
-                    }
-                    "blogDelete" -> op.string("id")?.let { database.blogPostDao().deleteByBlog(it); database.blogDao().delete(it) }
-                    "blogPostDelete" -> op.string("id")?.let { database.blogPostDao().delete(it) }
-                    "refillRequest" -> respondToRefillRequest(op)
                 }
+                "blog" -> (op["blog"] as? JsonObject)?.let { blog ->
+                    val id = blog.string("id") ?: return@let
+                    database.blogDao().upsert(
+                        BlogEntity(
+                            id = id,
+                            name = blog.string("name").orEmpty(),
+                            description = blog.string("description").orEmpty(),
+                            createdAt = blog.long("createdAt") ?: System.currentTimeMillis(),
+                            updatedAt = System.currentTimeMillis(),
+                        ),
+                    )
+                }
+                "blogPost" -> (op["post"] as? JsonObject)?.let { post ->
+                    val id = post.string("id") ?: return@let
+                    val blogId = post.string("blogId") ?: return@let
+                    database.blogPostDao().upsert(
+                        BlogPostEntity(
+                            id = id,
+                            blogId = blogId,
+                            title = post.string("title").orEmpty(),
+                            body = post.string("body").orEmpty(),
+                            attachmentsJson = post["attachments"]?.toString() ?: "[]",
+                            timestamp = post.long("timestamp") ?: System.currentTimeMillis(),
+                            updatedAt = System.currentTimeMillis(),
+                        ),
+                    )
+                }
+                "blogDelete" -> op.string("id")?.let { database.blogPostDao().deleteByBlog(it); database.blogDao().delete(it) }
+                "blogPostDelete" -> op.string("id")?.let { database.blogPostDao().delete(it) }
+                "refillRequest" -> queueRefillRequest(op)
+                "refillCancel" -> op.string("requestId")?.let { dismissPendingRefill(it) }
             }
-            (entry["id"] as? JsonPrimitive)?.let(ackIds::add)
         }
         if (ackIds.isNotEmpty()) bufferClientAcks(ownContainer, ackIds)
 
-        if (refillEntries.isNotEmpty() && refillContainer != null) {
+        if (controlEntries.isNotEmpty()) {
+            // Shared entries are read without ACK: one device must not delete
+            // the request for the others.
+            val controlOps = collectClientOps(
+                controlEntries,
+                CLIENT_REFILL_CONTROL_CONTAINER,
+                mutableListOf(),
+            )
+            handleRefillControlOps(controlOps)
+        }
+
+        if (refillContainer != null && refillContainerSeen && refillEntries.isEmpty()) {
+            // The container is drained: stop reading it after cancel/finish.
+            noteRefillContainerEmpty(refillContainer)
+        } else if (refillEntries.isNotEmpty() && refillContainer != null) {
             val refillAckIds = mutableListOf<JsonElement>()
-            applyRefillOps(refillEntries, refillAckIds)
+            val refillOps = collectClientOps(refillEntries, refillContainer, refillAckIds)
+            applyRefillOps(refillOps)
             if (refillAckIds.isNotEmpty()) bufferClientAcks(refillContainer, refillAckIds)
         }
 
@@ -1783,11 +2314,22 @@ class NetworkSession(
         val me = clientId()
         val validTargets = targets.filter { it.isNotBlank() && it != me }
         if (validTargets.isEmpty()) return
+        val max = maxMessageSize()
+        if (max == null) {
+            for (target in validTargets) {
+                for (op in ops) {
+                    pendingPolicyOps += CLIENT_CONTAINER_PREFIX + target to op
+                }
+            }
+            return
+        }
         val entries = mutableListOf<Pair<String, String>>()
         for (op in ops) {
-            val payload = encryptClientPayload(op)
+            val payloads = ClientSyncParts.split(op, max).map { encryptClientPayload(it) }
             for (target in validTargets) {
-                entries += CLIENT_CONTAINER_PREFIX + target to payload
+                for (payload in payloads) {
+                    entries += CLIENT_CONTAINER_PREFIX + target to payload
+                }
             }
         }
         runCatching { appendContainers(entries) }
@@ -2024,6 +2566,41 @@ class NetworkSession(
         database.metaDao().put(MetaEntity(META_PENDING_PUBKEY_REQUESTS, array.toString()))
     }
 
+    /**
+     * Shares messages from a send_receive response with the other devices of
+     * this address (#62). The node returns the sender's own echomail/protocol
+     * copy in the same response, so without this step the other devices never
+     * see it: outbound_local is already marked delivering for the sender.
+     *
+     * Netmail copies sent by this address are excluded: they use the "sent"
+     * op. Incoming netmail from other addresses is shared as a message.
+     */
+    private suspend fun shareResponseMessages(messages: List<JsonObject>) {
+        if (!clientSyncEnabled || messages.isEmpty()) return
+        val known = if (knownClients.isEmpty()) loadKnownClients() else knownClients
+        if (known.isEmpty()) return
+        knownClients = known
+        val me = profile.address
+        val ops = messages.mapNotNull { message ->
+            val type = message.string("type") ?: return@mapNotNull null
+            // A netmail copy from this address is the local Sent copy, which
+            // recordSentNetmail shares as "sent". Incoming netmail from other
+            // addresses must still reach the other devices.
+            if (type == "netmail" && message.string("sender_address") == me) {
+                return@mapNotNull null
+            }
+            buildJsonObject {
+                put("op", "message")
+                put("message", message)
+            }
+        }
+        if (ops.isEmpty()) return
+        appendOpsToClients(known, ops)
+        // Direct sends happen outside syncLocked; flush immediately so the
+        // other devices see the message without waiting for the next tick.
+        flushClientAppends()
+    }
+
     private suspend fun sendMessages(messages: List<JsonObject>): JsonElement {
         val types = messages.mapNotNull { it.string("type") }
         AppLog.debug(LogCategory.NETWORK, "send ${messages.size} message(s)", types.joinToString(","))
@@ -2035,6 +2612,13 @@ class NetworkSession(
         val response = api.postSendReceive(body.toString(), auth, retryable = false)
         if (response is JsonObject) {
             rateLimitUsage = parseRateLimits(response["rate_limit"])
+            (response["client_synchronize"] as? JsonPrimitive)?.content?.let {
+                clientSyncEnabled = it == "true"
+            }
+            (response["client_sync_append_supported"] as? JsonPrimitive)?.content?.let {
+                clientSyncAppendSupported = it == "true"
+            }
+            val shared = mutableListOf<JsonObject>()
             // Persist protocol/message data before acknowledging packet ids (#350):
             // an ACK must never outrun the local database write.
             (response["messages"] as? JsonArray)?.forEach { element ->
@@ -2043,10 +2627,12 @@ class NetworkSession(
                 // request, so its reason must not be dropped here (#14).
                 when (val result = processIncoming(message)) {
                     is Incoming.Error -> pendingErrors += result.text
+                    is Incoming.Stored, is Incoming.Updated -> shared += message
                     else -> {}
                 }
             }
             storeDeliveredIds(response["local_packet_ids"] as? JsonArray)
+            shareResponseMessages(shared)
         }
         return response
     }
@@ -2291,6 +2877,7 @@ class NetworkSession(
      * stays queued so one request stays within the node's count/body limits.
      */
     private suspend fun takeClientAppends(): JsonArray {
+        if (!prepareClientAppends()) return JsonArray(emptyList())
         ensureClientAppendsLoaded()
         val taken = mutableListOf<Pair<String, String>>()
         var bytes = 0L
@@ -2336,14 +2923,21 @@ class NetworkSession(
     private suspend fun ensureClientAppendsLoaded() {
         if (clientAppendsLoaded) return
         val raw = database.metaDao().get(META_PENDING_CLIENT_APPENDS)
-        val array = raw?.let {
-            runCatching { json.parseToJsonElement(it) as JsonArray }.getOrNull()
+        val element = raw?.let { runCatching { json.parseToJsonElement(it) }.getOrNull() }
+        val array = when (element) {
+            is JsonArray -> element
+            is JsonObject -> element["entries"] as? JsonArray
+            else -> null
         }
+        clientAppendsLegacy = raw != null && (
+            element is JsonArray ||
+                (element as? JsonObject)?.get("version")?.jsonPrimitive?.intOrNull != CLIENT_APPENDS_VERSION
+            )
         if (array != null) {
             synchronized(pendingClientAppends) {
                 pendingClientAppends.clear()
-                for (element in array) {
-                    val obj = element as? JsonObject ?: continue
+                for (entry in array) {
+                    val obj = entry as? JsonObject ?: continue
                     val name = obj.string("name") ?: continue
                     val payload = obj.string("payload") ?: continue
                     pendingClientAppends += name to payload
@@ -2351,6 +2945,49 @@ class NetworkSession(
             }
         }
         clientAppendsLoaded = true
+    }
+
+    /**
+     * Re-encodes queued payloads that cannot be sent under the current policy:
+     * legacy entries written before part splitting and entries queued while a
+     * larger max_message_size was in effect (#391). Returns false when the
+     * policy is not loaded and a legacy entry is still waiting for it.
+     */
+    private suspend fun prepareClientAppends(): Boolean {
+        ensureClientAppendsLoaded()
+        val snapshot = synchronized(pendingClientAppends) { pendingClientAppends.toList() }
+        if (snapshot.isEmpty()) return true
+        val max = maxMessageSize() ?: return !clientAppendsLegacy
+        if (!clientAppendsLegacy && snapshot.all { it.second.length <= max }) return true
+
+        val rebuilt = mutableListOf<Pair<String, String>>()
+        for ((name, payload) in snapshot) {
+            if (!clientAppendsLegacy && payload.length <= max) {
+                rebuilt += name to payload
+                continue
+            }
+            val op = decryptClientPayload(payload)
+            // A part op is already a fragment; splitting it again would nest
+            // part ops and confuse the receiver.
+            if (op == null || op.string("op") == ClientSyncParts.PART) {
+                android.util.Log.w("NetworkSession", "dropping unsendable client sync append: $name")
+                continue
+            }
+            ClientSyncParts.split(op, max).forEach { part ->
+                rebuilt += name to encryptClientPayload(part)
+            }
+        }
+        synchronized(pendingClientAppends) {
+            // appendContainers only appends, so entries past the snapshot were
+            // queued while the old ones were being re-encoded.
+            val added = pendingClientAppends.drop(snapshot.size)
+            pendingClientAppends.clear()
+            pendingClientAppends.addAll(rebuilt)
+            pendingClientAppends.addAll(added)
+        }
+        clientAppendsLegacy = false
+        saveClientAppends()
+        return true
     }
 
     /** Persists the append queue so a process restart does not lose sync ops. */
@@ -2364,7 +3001,17 @@ class NetworkSession(
                 })
             }
         }
-        database.metaDao().put(MetaEntity(META_PENDING_CLIENT_APPENDS, array.toString()))
+        // Keep the old bare-array shape until the legacy entries are migrated,
+        // so a restart before that does not make them look safe.
+        val stored = if (clientAppendsLegacy) {
+            array.toString()
+        } else {
+            buildJsonObject {
+                put("version", CLIENT_APPENDS_VERSION)
+                put("entries", array)
+            }.toString()
+        }
+        database.metaDao().put(MetaEntity(META_PENDING_CLIENT_APPENDS, stored))
     }
 
     /** Splits entries by count and by an approximate body-size budget. */
@@ -2416,20 +3063,29 @@ class NetworkSession(
         private const val META_DELIVERED_IDS = "pending_delivered_ids"
         private const val META_CLIENT_ACKS = "pending_client_acks"
         private const val META_PENDING_CLIENT_APPENDS = "pending_client_appends"
+        private const val CLIENT_APPENDS_VERSION = 2
         private const val MAX_CLIENT_SYNC_APPEND_ENTRIES = 200
         private const val MAX_CLIENT_SYNC_APPEND_BYTES = 4 * 1024 * 1024
         private const val META_CLIENT_ID = "client_id"
         private const val META_KNOWN_CLIENTS = "client_sync_known"
         const val CLIENT_LIST_CONTAINER = "client_synchronize"
+        const val CLIENT_REFILL_CONTROL_CONTAINER = "client_refill_control"
         const val CLIENT_CONTAINER_PREFIX = "outbound_client_"
         const val REFILL_CONTAINER_PREFIX = "refill_client_"
         private const val REFILL_READ_LIMIT = 10
-        private const val REFILL_TIMEOUT_MS = 2 * 60 * 1000L
+        private const val REFILL_CLEANUP_DELAY_MS = 60_000L
+        // A large mailbox is transferred in parts and may take several poll cycles.
+        private const val REFILL_TIMEOUT_MS = 10 * 60 * 1000L
+        private const val REFILL_PENDING_TTL_MS = REFILL_TIMEOUT_MS
+        private const val REFILL_DRAIN_MS = REFILL_TIMEOUT_MS
         private const val REFILL_CHUNK_MESSAGES = 50
         private const val REFILL_CHUNK_BYTES = 256 * 1024
         private const val REQUEST_IDS_KEPT = 50
         private const val META_CLIENT_REFILL = "client_refill"
         private const val META_CLIENT_REFILL_SERVED = "client_refill_served"
+        private const val META_PENDING_REFILLS = "pending_client_refills"
+        private const val META_REFILL_DRAIN = "client_refill_drain"
+        private const val PART_BUFFER_TTL_MS = 10 * 60 * 1000L
         private const val META_ECHO_GROUPS = "echo_groups"
         /** Single-use invite voucher. */
         const val VOUCHER_INVITE = "invite"

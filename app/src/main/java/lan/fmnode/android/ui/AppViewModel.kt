@@ -32,6 +32,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import lan.fmnode.android.BuildConfig
+import lan.fmnode.android.network.ClientContainerUi
 import lan.fmnode.android.network.ClientRefillStatus
 import lan.fmnode.android.network.ClientRefillUi
 import lan.fmnode.android.network.FmApiException
@@ -70,6 +71,7 @@ enum class AppScreen {
     Unlock, Networks, AddNetwork,
     Echoes, Echo, Compose, MessageDetail,
     Blog, BlogCompose,
+    ClientContainers,
     Netmail, NetmailDetail, NetmailCompose,
     Search, Protocols,
     QrScanner,
@@ -600,6 +602,10 @@ data class UiState(
     val network: NetworkSnapshot? = null,
     /** Multi-device mailbox refill state (#56). */
     val clientRefill: ClientRefillUi = ClientRefillUi(),
+    /** Client synchronize container browser (#394). */
+    val clientContainers: List<ClientContainerUi> = emptyList(),
+    val clientContainersLoading: Boolean = false,
+    val clientContainersError: UiError? = null,
     /** Daily rate-limit usage reported by the node (address-wide). */
     val rateLimits: Map<String, RateLimitUsage> = emptyMap(),
     /** fm-app parity: allow sending over the daily rate limit. */
@@ -1117,6 +1123,7 @@ class AppViewModel(
                     allowSendingWithoutRateLimit = allowRateOverride,
                 )
             }
+            ensurePolicyParams(opened)
             loadEchoGroups(opened)
             _state.update { it.copy(syncing = true) }
             // Local work first: the echo list is stored on the device, so the
@@ -1152,6 +1159,36 @@ class AppViewModel(
                 )
             }
         }
+    }
+
+    /**
+     * A keys import creates a profile with no cached policy (policyJson = "{}").
+     * Client-sync splitting needs max_message_size from it, so fetch the
+     * current policy once and store it. The node accepts the imported identity
+     * because the address already signed this policy on another device.
+     */
+    private suspend fun ensurePolicyParams(opened: NetworkSession) {
+        if (hasPolicyParameters(opened.profile.policyJson)) return
+        val policy = runCatching { opened.fetchPolicy() }.getOrNull() ?: return
+        val policyJson = policy.payload.toString()
+        if (!hasPolicyParameters(policyJson)) return
+        manager.updateProfilePolicy(opened.profile.id, policyJson)
+        opened.applyPolicyJson(policyJson)
+        _state.update {
+            it.copy(
+                activeProfile = it.activeProfile?.copy(policyJson = policyJson),
+                networkName = networkNameFromPolicyJson(policyJson),
+                voucherEnabled = policyFlag(policyJson, "voucher_enable", true),
+            )
+        }
+    }
+
+    private fun hasPolicyParameters(policyJson: String): Boolean {
+        val root = runCatching { messageJson.parseToJsonElement(policyJson).jsonObject }.getOrNull()
+            ?: return false
+        val params = (root["policy"] as? JsonObject)?.get("parameters") as? JsonObject
+            ?: root["parameters"] as? JsonObject
+        return params?.get("max_message_size") != null
     }
 
     /**
@@ -4250,6 +4287,58 @@ class AppViewModel(
         _state.update { it.copy(screen = AppScreen.DataTransfer) }
     }
 
+    /** Opens the client synchronize container browser (#394). */
+    fun openClientContainers() {
+        _state.update {
+            it.copy(
+                screen = AppScreen.ClientContainers,
+                clientContainersError = null,
+            )
+        }
+        refreshClientContainers()
+    }
+
+    fun closeClientContainers() {
+        _state.update { it.copy(screen = AppScreen.Settings) }
+    }
+
+    fun refreshClientContainers() {
+        val opened = networkSession ?: return
+        _state.update { it.copy(clientContainersLoading = true, clientContainersError = null) }
+        viewModelScope.launch {
+            runCatching { opened.clientContainers() }
+                .onSuccess { list ->
+                    _state.update {
+                        it.copy(clientContainers = list, clientContainersLoading = false)
+                    }
+                }
+                .onFailure { error ->
+                    _state.update {
+                        it.copy(
+                            clientContainersLoading = false,
+                            clientContainersError = UiError.Failed(error.message ?: "Failed"),
+                        )
+                    }
+                }
+        }
+    }
+
+    fun deleteClientContainer(name: String) {
+        val opened = networkSession ?: return
+        viewModelScope.launch {
+            runCatching { opened.clearClientContainer(name) }
+                .onSuccess {
+                    AppLog.info(LogCategory.APP, "client container cleared", name)
+                    refreshClientContainers()
+                }
+                .onFailure { error ->
+                    _state.update {
+                        it.copy(clientContainersError = UiError.Failed(error.message ?: "Failed"))
+                    }
+                }
+        }
+    }
+
     /** Asks the other devices of this address for their local mailbox (#56). */
     fun startClientRefill() {
         val opened = networkSession ?: return
@@ -4276,6 +4365,27 @@ class AppViewModel(
     fun cancelClientRefill() {
         val opened = networkSession ?: return
         viewModelScope.launch { runCatching { opened.cancelClientRefill() } }
+    }
+
+    /** The user pressed Respond on an incoming full-refill request (#391). */
+    fun respondToPendingRefill(requestId: String) {
+        val opened = networkSession ?: return
+        viewModelScope.launch {
+            runCatching { opened.respondToPendingRefill(requestId) }
+                .onFailure { error ->
+                    AppLog.error(
+                        LogCategory.APP,
+                        "client refill respond failed",
+                        error.message.orEmpty(),
+                    )
+                }
+        }
+    }
+
+    /** The user dismissed an incoming full-refill request. */
+    fun dismissPendingRefill(requestId: String) {
+        val opened = networkSession ?: return
+        viewModelScope.launch { runCatching { opened.dismissPendingRefill(requestId) } }
     }
 
     fun openSettings() {

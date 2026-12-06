@@ -1,6 +1,6 @@
 # FM Client (Android)
 
-Multi-network client for FM networks ([fm-node](https://github.org/fm-hive/fm-node)),
+Multi-network client for FM networks ([fm-go](https://forgejo.lan/lan/fm-go)),
 written in Kotlin with Jetpack Compose.
 
 Unlike fm-app (one network per browser profile), every network profile here has

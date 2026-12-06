@@ -196,6 +196,12 @@ class MainActivity : ComponentActivity() {
                             state = state.clientRefill,
                             onStart = viewModel::startClientRefill,
                             onCancel = viewModel::cancelClientRefill,
+                            onRespond = viewModel::respondToPendingRefill,
+                            onDismiss = viewModel::dismissPendingRefill,
+                            onContainers = viewModel::openClientContainers,
+                            onCloseContainers = viewModel::closeClientContainers,
+                            onRefreshContainers = viewModel::refreshClientContainers,
+                            onDeleteContainer = viewModel::deleteClientContainer,
                         ),
                     ),
                     echoActions = EchoActionsCallbacks(

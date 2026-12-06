@@ -378,6 +378,7 @@ fun FmRoot(
             AppScreen.Outbox -> onCloseOutbox()
             AppScreen.Logs -> onOpenSettings()
             AppScreen.DataTransfer -> onOpenSettings()
+            AppScreen.ClientContainers -> feedSettings.clientSync.onCloseContainers()
             AppScreen.Settings -> onSelectEchoTab()
         }
     }
@@ -818,6 +819,14 @@ fun FmRoot(
             onClearReply = onClearNetmailReply,
         )
         AppScreen.Logs -> LogsScreen(onBack = onOpenSettings)
+        AppScreen.ClientContainers -> ClientContainersScreen(
+            containers = state.clientContainers,
+            loading = state.clientContainersLoading,
+            error = (state.clientContainersError as? UiError.Failed)?.text,
+            onBack = feedSettings.clientSync.onCloseContainers,
+            onRefresh = feedSettings.clientSync.onRefreshContainers,
+            onDelete = feedSettings.clientSync.onDeleteContainer,
+        )
         AppScreen.DataTransfer -> DataTransferScreen(
             onBack = onOpenSettings,
             onExportKeys = onExportKeys,

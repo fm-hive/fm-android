@@ -23,6 +23,7 @@ import lan.fmnode.android.crypto.Encoding
 import lan.fmnode.android.storage.DraftEntity
 import lan.fmnode.android.storage.EchoEntity
 import lan.fmnode.android.storage.MessageEntity
+import lan.fmnode.android.storage.MetaEntity
 import lan.fmnode.android.storage.OutboxEntity
 import lan.fmnode.android.storage.ProfileDatabase
 import lan.fmnode.android.storage.ProfileEntity
@@ -64,12 +65,14 @@ class NetworkSessionTest {
     private var lastControl: JsonObject? = null
     private var echoList: JsonElement = buildJsonArray {}
     private var sendReceiveResponse: JsonObject = emptySendReceive()
+    private var sendResponseOverride: JsonObject? = null
     private var unsubscribeNotFound = false
     private var sendReceiveGate: java.util.concurrent.CountDownLatch? = null
     private val sendReceiveActive = java.util.concurrent.atomic.AtomicInteger()
     private val sendReceiveMaxActive = java.util.concurrent.atomic.AtomicInteger()
     private var otherAddress = ":0:2"
     private var voucherResponse: JsonElement = JsonPrimitive("voucher-code-1")
+    private var clientSyncResponse: JsonObject = JsonObject(emptyMap())
 
     private fun emptySendReceive(): JsonObject = buildJsonObject {
         put("messages", buildJsonArray {})
@@ -84,6 +87,7 @@ class NetworkSessionTest {
             .build()
         unsubscribeNotFound = false
         sendReceiveGate = null
+        sendResponseOverride = null
         sendReceiveActive.set(0)
         sendReceiveMaxActive.set(0)
         server = MockWebServer()
@@ -110,7 +114,11 @@ class NetworkSessionTest {
                             // message in the response to a send: answer sends with
                             // an empty list (also prevents a feedback loop when the
                             // auto pubkey response itself is sent).
-                            if ((outgoing?.size ?: 0) > 0) emptySendReceive() else sendReceiveResponse
+                            if ((outgoing?.size ?: 0) > 0) {
+                                sendResponseOverride ?: emptySendReceive()
+                            } else {
+                                sendReceiveResponse
+                            }
                         } finally {
                             sendReceiveActive.decrementAndGet()
                         }
@@ -163,7 +171,7 @@ class NetworkSessionTest {
                     "subscribe_echo" -> JsonObject(emptyMap())
                     "client_synchronize" -> {
                         lastControl?.let { clientSyncRequests += it }
-                        JsonObject(emptyMap())
+                        clientSyncResponse
                     }
                     "voucher" -> voucherResponse
                     "nodes" -> buildJsonArray {
@@ -213,7 +221,7 @@ class NetworkSessionTest {
             seedSaltB64 = "",
             seedIvB64 = "",
             seedIterations = 100_000,
-            policyJson = "{}",
+            policyJson = """{"policy":{"parameters":{"max_message_size":"1048576"}}}""",
             createdAt = 0,
             lastSyncAt = null,
         )
@@ -232,6 +240,140 @@ class NetworkSessionTest {
     private fun data(vararg pairs: Pair<String, String>): String = buildJsonObject {
         pairs.forEach { (key, value) -> put(key, value) }
     }.toString()
+
+    /** Decrypted client_synchronize append entries (name to op). */
+    private fun appendOps(): List<Pair<String, JsonObject>> =
+        clientSyncRequests.flatMap { control ->
+            val data = control["data"] as? JsonObject ?: return@flatMap emptyList()
+            if (data["action"]?.jsonPrimitive?.content != "append") return@flatMap emptyList()
+            (data["entries"] as? JsonArray)?.mapNotNull { element ->
+                val entry = element as? JsonObject ?: return@mapNotNull null
+                val name = entry["name"]?.jsonPrimitive?.content ?: return@mapNotNull null
+                val payload = entry["payload"]?.jsonPrimitive?.content ?: return@mapNotNull null
+                val text = runCatching {
+                    String(CryptoService.decryptJwe(payload, CryptoService.x25519PrivateKeyFromSeed(userSeed)))
+                }.getOrElse { payload }
+                name to Json.parseToJsonElement(text).jsonObject
+            } ?: emptyList()
+        }
+
+    @Test
+    fun `sent echo is forwarded to other clients from the send response`() = runBlocking {
+        db.metaDao().put(MetaEntity("client_id", "client-1"))
+        db.metaDao().put(MetaEntity("client_sync_known", """["other-1"]"""))
+        sendResponseOverride = buildJsonObject {
+            put(
+                "messages",
+                buildJsonArray {
+                    add(incomingEcho("m-sent", "General", data("subject" to "Sent")))
+                },
+            )
+            put("local_packet_ids", buildJsonArray {})
+            put("client_synchronize", true)
+            put("client_sync_append_supported", false)
+        }
+
+        val result = session.postEcho("General", "Sent", "body")
+        assertFalse(result.queued)
+
+        val append = clientSyncRequests.firstOrNull { control ->
+            ((control["data"] as? JsonObject)?.get("action") as? JsonPrimitive)?.content == "append"
+        } ?: error("no client_synchronize append for the sent echo")
+        val entries = appendEntries(append)
+        val forward = entries.firstOrNull {
+            it["name"]?.jsonPrimitive?.content == "outbound_client_other-1"
+        } ?: error("sent echo was not forwarded to outbound_client_other-1")
+        val op = clientSyncPayload(forward)
+        assertEquals("message", op["op"]!!.jsonPrimitive.content)
+        assertEquals("m-sent", op["message"]!!.jsonObject["message_id"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun `sent protocol message is forwarded to other clients`() = runBlocking {
+        db.metaDao().put(MetaEntity("client_id", "client-1"))
+        db.metaDao().put(MetaEntity("client_sync_known", """["other-1"]"""))
+        sendResponseOverride = buildJsonObject {
+            put(
+                "messages",
+                buildJsonArray {
+                    add(
+                        buildJsonObject {
+                            put("message_id", "vote-1")
+                            put("type", "vote")
+                            put("sender_address", profileAddress())
+                            put("echo_name", "General")
+                            put("timestamp", 1)
+                            put("data", """{"proto":"vote","type":"poster","variants":["yes","no"]}""")
+                            put("jws", "header.payload.signature")
+                        },
+                    )
+                },
+            )
+            put("local_packet_ids", buildJsonArray {})
+            put("client_synchronize", true)
+            put("client_sync_append_supported", false)
+        }
+
+        session.postProtocol("General", "vote", """{"proto":"vote","type":"poster","variants":["yes","no"]}""")
+
+        val append = clientSyncRequests.firstOrNull { control ->
+            ((control["data"] as? JsonObject)?.get("action") as? JsonPrimitive)?.content == "append"
+        } ?: error("no client_synchronize append for the vote")
+        val entry = appendEntries(append).firstOrNull {
+            it["name"]?.jsonPrimitive?.content == "outbound_client_other-1"
+        } ?: error("vote was not forwarded to outbound_client_other-1")
+        val op = clientSyncPayload(entry)
+        assertEquals("message", op["op"]!!.jsonPrimitive.content)
+        assertEquals("vote", op["message"]!!.jsonObject["type"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun `sent netmail is not forwarded as a regular message`() = runBlocking {
+        db.metaDao().put(MetaEntity("client_id", "client-1"))
+        db.metaDao().put(MetaEntity("client_sync_known", """["other-1"]"""))
+        db.pubkeyDao().upsert(
+            PubkeyEntity(
+                address = otherAddress,
+                signPublicKeyB64 = Encoding.base64Encode(otherPublicKey),
+                thumbprint = CryptoService.thumbprint(otherPublicKey),
+                updatedAt = System.currentTimeMillis(),
+            ),
+        )
+        sendResponseOverride = buildJsonObject {
+            put(
+                "messages",
+                buildJsonArray {
+                    add(
+                        buildJsonObject {
+                            put("message_id", "m-netmail")
+                            put("type", "netmail")
+                            put("sender_address", profileAddress())
+                            put("recipient_address", otherAddress)
+                            put("timestamp", 1)
+                            put("data", """{"subject":"secret","body":"text"}""")
+                            put("jws", "header.payload.signature")
+                        },
+                    )
+                },
+            )
+            put("local_packet_ids", buildJsonArray {})
+            put("client_synchronize", true)
+            put("client_sync_append_supported", false)
+        }
+
+        val result = session.sendNetmail(otherAddress, "secret", "text")
+        assertFalse(result.queued)
+
+        val ops = clientSyncRequests.mapNotNull { control ->
+            ((control["data"] as? JsonObject)?.get("action") as? JsonPrimitive)?.content?.let { action ->
+                if (action == "append") appendEntries(control).map { clientSyncPayload(it) } else null
+            }
+        }.flatten()
+        assertTrue(ops.none { it["op"]?.jsonPrimitive?.content == "message" })
+        assertTrue(ops.any { it["op"]?.jsonPrimitive?.content == "sent" })
+    }
+
+    private fun profileAddress(): String = session.profile.address
 
     private fun incomingEcho(messageId: String, echoName: String, dataJson: String): JsonObject =
         buildJsonObject {
@@ -610,6 +752,123 @@ class NetworkSessionTest {
     }
 
     @Test
+    fun `legacy oversized client appends are re-split below the policy limit`() = runBlocking {
+        sendReceiveResponse = buildJsonObject {
+            put("messages", buildJsonArray {})
+            put("local_packet_ids", buildJsonArray {})
+            put("client_synchronize", true)
+            put("client_sync_append_supported", true)
+        }
+        val op = buildJsonObject {
+            put("op", "message")
+            put(
+                "message",
+                buildJsonObject {
+                    put("message_id", "legacy-1")
+                    // Small enough for one SQLite meta row, large enough that
+                    // the JWE payload exceeds the 1 MiB policy limit.
+                    put("data", "x".repeat(900_000))
+                },
+            )
+        }
+        val legacyPayload = CryptoService.encryptJwe(
+            op.toString().toByteArray(),
+            CryptoService.x25519PublicKeyFromEd25519(userPublicKey),
+        )
+        assertTrue(legacyPayload.length > 1_048_576)
+        // Version 1 queue: a bare array of already-encrypted payloads.
+        db.metaDao().put(
+            MetaEntity(
+                "pending_client_appends",
+                buildJsonArray {
+                    add(
+                        buildJsonObject {
+                            put("name", "outbound_client_other")
+                            put("payload", legacyPayload)
+                        },
+                    )
+                }.toString(),
+            ),
+        )
+
+        // The first sync learns that embedded appends are supported.
+        session.sync()
+        session.sync()
+
+        // The queue may be drained either by a dedicated client_synchronize
+        // append (the session starts without embedded-append support) or by
+        // the next send_receive. Both paths must carry only policy-sized parts.
+        val payloads = mutableListOf<String>()
+        for (request in clientSyncRequests) {
+            val data = request["data"] as? JsonObject ?: continue
+            if (data["action"]?.jsonPrimitive?.content != "append") continue
+            (data["entries"] as? JsonArray)?.forEach { element ->
+                val entry = element as? JsonObject ?: return@forEach
+                entry["payload"]?.jsonPrimitive?.content?.let(payloads::add)
+            }
+        }
+        val embedded = lastSendReceiveControl!!["data"]!!.jsonObject["client_sync_append"] as? JsonArray
+        embedded?.forEach { element ->
+            val entry = element as? JsonObject ?: return@forEach
+            entry["payload"]?.jsonPrimitive?.content?.let(payloads::add)
+        }
+
+        val parts = mutableListOf<JsonObject>()
+        for (payload in payloads) {
+            assertTrue("payload ${payload.length} exceeds the policy", payload.length <= 1_048_576)
+            val plaintext = String(
+                CryptoService.decryptJwe(payload, CryptoService.x25519PrivateKeyFromSeed(userSeed)),
+            )
+            val part = Json.parseToJsonElement(plaintext).jsonObject
+            if (part["op"]?.jsonPrimitive?.content == ClientSyncParts.PART) parts += part
+        }
+        assertTrue(parts.size > 1)
+        assertEquals(op, ClientSyncParts.join(parts))
+
+        val stored = Json.parseToJsonElement(db.metaDao().get("pending_client_appends")!!).jsonObject
+        assertEquals(2, stored["version"]!!.jsonPrimitive.int)
+        assertEquals(0, stored["entries"]!!.jsonArray.size)
+    }
+
+    @Test
+    fun `client containers list and clear through client_synchronize`() = runBlocking {
+        clientSyncResponse = buildJsonObject {
+            put(
+                "containers",
+                buildJsonArray {
+                    add(buildJsonObject {
+                        put("name", "outbound_client_b")
+                        put("entries", 2)
+                        put("bytes", 2048)
+                        put("oldest", "2026-11-22T10:00:00Z")
+                        put("newest", "2026-11-22T11:00:00Z")
+                    })
+                    add(buildJsonObject {
+                        put("name", "client_synchronize")
+                        put("entries", 3)
+                        put("bytes", 100)
+                    })
+                },
+            )
+        }
+        val containers = session.clientContainers()
+        assertEquals(listOf("client_synchronize", "outbound_client_b"), containers.map { it.name })
+        assertEquals(2L, containers.first { it.name == "outbound_client_b" }.entries)
+        assertEquals(2048L, containers.first { it.name == "outbound_client_b" }.bytes)
+
+        clientSyncResponse = buildJsonObject {
+            put("name", "outbound_client_b")
+            put("deleted", 2)
+        }
+        assertEquals(2L, session.clearClientContainer("outbound_client_b"))
+        assertTrue(clientSyncRequests.any { control ->
+            val data = control["data"] as? JsonObject ?: return@any false
+            data["action"]?.jsonPrimitive?.content == "clear" &&
+                data["name"]?.jsonPrimitive?.content == "outbound_client_b"
+        })
+    }
+
+    @Test
     fun `client refill asks other clients and reads its refill container`() = runBlocking {
         sendReceiveResponse = buildJsonObject {
             put("messages", buildJsonArray {})
@@ -643,7 +902,11 @@ class NetworkSessionTest {
 
         assertEquals(ClientRefillStatus.Waiting, state.status)
         assertEquals(1, state.expected)
-        assertTrue(clientSyncRequests.isNotEmpty())
+        val requests = appendOps().filter { (_, op) ->
+            op["op"]?.jsonPrimitive?.content == "refillRequest"
+        }
+        assertEquals(1, requests.size)
+        assertEquals("client_refill_control", requests.single().first)
 
         session.sync()
         val reads = lastSendReceiveControl!!["data"]!!.jsonObject["client_sync_read"]!!.jsonArray
@@ -779,7 +1042,119 @@ class NetworkSessionTest {
     }
 
     @Test
-    fun `a refill request in the own queue is answered once`() = runBlocking {
+    fun `the first refill responder wins and the others are cancelled`() = runBlocking {
+        sendReceiveResponse = buildJsonObject {
+            put("messages", buildJsonArray {})
+            put("local_packet_ids", buildJsonArray {})
+            put("client_synchronize", true)
+            put("client_sync_append_supported", true)
+            put(
+                "client_container_entries",
+                buildJsonArray {
+                    add(
+                        buildJsonObject {
+                            put("name", "client_synchronize")
+                            put(
+                                "entries",
+                                buildJsonArray {
+                                    add(buildJsonObject {
+                                        put("id", 1)
+                                        put("payload", """{"op":"add","client":"other-1"}""")
+                                    })
+                                    add(buildJsonObject {
+                                        put("id", 2)
+                                        put("payload", """{"op":"add","client":"other-2"}""")
+                                    })
+                                },
+                            )
+                        },
+                    )
+                },
+            )
+        }
+        session.startClientRefill()
+        val clientId = db.metaDao().get("client_id")!!
+        val refill = Json.parseToJsonElement(db.metaDao().get("client_refill")!!).jsonObject
+        val requestId = refill["requestId"]!!.jsonPrimitive.content
+        val refillContainer = "refill_client_$clientId"
+        fun chunk(from: String, messageId: String, id: Int): JsonObject = buildJsonObject {
+            put("id", id)
+            put("payload", buildJsonObject {
+                put("op", "refillChunk")
+                put("requestId", requestId)
+                put("from", from)
+                put("entries", buildJsonArray {
+                    add(buildJsonObject {
+                        put("store", "echo_General")
+                        put("message", buildJsonObject {
+                            put("message_id", messageId)
+                            put("type", "echomail")
+                            put("sender_address", ":0:2")
+                            put("timestamp", 100)
+                            put("data", """{"subject":"$messageId"}""")
+                        })
+                    })
+                })
+            }.toString())
+        }
+        sendReceiveResponse = buildJsonObject {
+            put("messages", buildJsonArray {})
+            put("local_packet_ids", buildJsonArray {})
+            put("client_synchronize", true)
+            put("client_sync_append_supported", true)
+            put(
+                "client_container_entries",
+                buildJsonArray {
+                    add(
+                        buildJsonObject {
+                            put("name", "client_refill_control")
+                            put(
+                                "entries",
+                                buildJsonArray {
+                                    add(buildJsonObject {
+                                        put("id", 9)
+                                        put("payload", """{"op":"refillServed","requestId":"$requestId","from":"other-2"}""")
+                                    })
+                                },
+                            )
+                        },
+                    )
+                    add(
+                        buildJsonObject {
+                            put("name", refillContainer)
+                            put(
+                                "entries",
+                                buildJsonArray {
+                                    add(chunk("other-1", "m-other-1", 11))
+                                    add(chunk("other-2", "m-other-2", 12))
+                                    add(buildJsonObject {
+                                        put("id", 13)
+                                        put("payload", """{"op":"refillDone","requestId":"$requestId","from":"other-2","messages":1}""")
+                                    })
+                                },
+                            )
+                        },
+                    )
+                },
+            )
+        }
+
+        session.sync()
+
+        assertEquals(ClientRefillStatus.Done, session.clientRefill.value.status)
+        assertEquals("other-2", session.clientRefill.value.servedBy)
+        assertNull(db.messageDao().getByEchoAndId("General", "m-other-1"))
+        assertNotNull(db.messageDao().getByEchoAndId("General", "m-other-2"))
+        val cancels = appendOps().filter { (_, op) ->
+            op["op"]?.jsonPrimitive?.content == "refillCancel"
+        }
+        assertEquals(1, cancels.size)
+        assertEquals("client_refill_control", cancels.single().first)
+        assertEquals("other-2", cancels.single().second["keep"]?.jsonPrimitive?.content)
+    }
+
+    @Test
+    fun `a refill request is queued and answered only by the Respond action`() = runBlocking {
         sendReceiveResponse = buildJsonObject {
             put("messages", buildJsonArray {})
             put("local_packet_ids", buildJsonArray {})
@@ -807,6 +1182,7 @@ class NetworkSessionTest {
             put("requestId", "req-1")
             put("from", "other-client")
             put("container", "refill_client_other-client")
+            put("createdAt", System.currentTimeMillis())
         }.toString()
         sendReceiveResponse = buildJsonObject {
             put("messages", buildJsonArray {})
@@ -818,7 +1194,7 @@ class NetworkSessionTest {
                 buildJsonArray {
                     add(
                         buildJsonObject {
-                            put("name", "outbound_client_$me")
+                            put("name", "client_refill_control")
                             put(
                                 "entries",
                                 buildJsonArray {
@@ -838,8 +1214,137 @@ class NetworkSessionTest {
 
         session.sync()
 
+        // The request is visible, but nothing was sent automatically.
+        assertEquals(1, session.clientRefill.value.pending.size)
+        assertEquals("req-1", session.clientRefill.value.pending.single().requestId)
+        assertFalse(db.metaDao().get("client_refill_served")?.contains("req-1") == true)
+
+        val sent = session.respondToPendingRefill("req-1")
+
+        assertEquals(1, sent)
+        assertEquals(0, session.clientRefill.value.pending.size)
         assertTrue(db.metaDao().get("client_refill_served")!!.contains("req-1"))
-        assertTrue(clientSyncRequests.isNotEmpty())
+        val served = clientSyncRequests.any { control ->
+            control["data"]?.jsonObject?.get("action")?.jsonPrimitive?.content == "append"
+        }
+        assertTrue(served)
+    }
+
+    @Test
+    fun `a refill cancel from the requester dismisses the pending request`() = runBlocking {
+        sendReceiveResponse = buildJsonObject {
+            put("messages", buildJsonArray {})
+            put("local_packet_ids", buildJsonArray {})
+            put("client_synchronize", true)
+            put("client_sync_append_supported", false)
+        }
+        session.sync()
+        val me = db.metaDao().get("client_id")!!
+        val request = buildJsonObject {
+            put("op", "refillRequest")
+            put("requestId", "req-cancel")
+            put("from", "other-client")
+            put("container", "refill_client_other-client")
+            put("createdAt", System.currentTimeMillis())
+        }.toString()
+        val cancel = buildJsonObject {
+            put("op", "refillCancel")
+            put("requestId", "req-cancel")
+            put("from", "other-client")
+        }.toString()
+        sendReceiveResponse = buildJsonObject {
+            put("messages", buildJsonArray {})
+            put("local_packet_ids", buildJsonArray {})
+            put("client_synchronize", true)
+            put("client_sync_append_supported", false)
+            put(
+                "client_container_entries",
+                buildJsonArray {
+                    add(
+                        buildJsonObject {
+                            put("name", "client_refill_control")
+                            put(
+                                "entries",
+                                buildJsonArray {
+                                    add(buildJsonObject {
+                                        put("id", 6)
+                                        put("payload", request)
+                                    })
+                                    add(buildJsonObject {
+                                        put("id", 7)
+                                        put("payload", cancel)
+                                    })
+                                },
+                            )
+                        },
+                    )
+                },
+            )
+        }
+
+        session.sync()
+
+        assertEquals(0, session.clientRefill.value.pending.size)
+        assertTrue(db.metaDao().get("client_refill_served")!!.contains("req-cancel"))
+    }
+
+    @Test
+    fun `client sync reassembles a multi-part message`() = runBlocking {
+        sendReceiveResponse = buildJsonObject {
+            put("messages", buildJsonArray {})
+            put("local_packet_ids", buildJsonArray {})
+            put("client_synchronize", true)
+            put("client_sync_append_supported", true)
+        }
+        session.sync()
+        val me = db.metaDao().get("client_id")!!
+        val message = buildJsonObject {
+            put("message_id", "m-part")
+            put("type", "echomail")
+            put("echo_name", "General")
+            put("sender_address", ":0:2")
+            put("timestamp", 100)
+            put("data", "x".repeat(20_000))
+        }
+        val op = buildJsonObject {
+            put("op", "message")
+            put("message", message)
+        }
+        val parts = ClientSyncParts.split(op, 512)
+        assertTrue(parts.size > 1)
+        sendReceiveResponse = buildJsonObject {
+            put("messages", buildJsonArray {})
+            put("local_packet_ids", buildJsonArray {})
+            put("client_synchronize", true)
+            put("client_sync_append_supported", true)
+            put(
+                "client_container_entries",
+                buildJsonArray {
+                    add(
+                        buildJsonObject {
+                            put("name", "outbound_client_$me")
+                            put(
+                                "entries",
+                                buildJsonArray {
+                                    parts.forEachIndexed { index, part ->
+                                        add(
+                                            buildJsonObject {
+                                                put("id", index + 1)
+                                                put("payload", part.toString())
+                                            },
+                                        )
+                                    }
+                                },
+                            )
+                        },
+                    )
+                },
+            )
+        }
+
+        session.sync()
+
+        assertNotNull(db.messageDao().getByEchoAndId("General", "m-part"))
     }
 
     @Test
