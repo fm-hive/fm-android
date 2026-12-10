@@ -66,6 +66,7 @@ class NetworkSession(
     val publicKey: ByteArray = CryptoService.publicKeyFromSeed(seed)
     private val x25519Private: ByteArray = CryptoService.x25519PrivateKeyFromSeed(seed)
     private val x25519Public: ByteArray = CryptoService.x25519PublicKeyFromEd25519(publicKey)
+    private val mlkemPublic: ByteArray = CryptoService.mlkemPublicKeyFromSeed(seed)
     private var registeredThisSession = false
     private var clientSyncEnabled = false
     /** Whether send_receive accepts client_sync_append (stage 2). */
@@ -337,7 +338,7 @@ class NetworkSession(
 
     /** Fetches the current network policy (phase 1, encrypted for us). */
     suspend fun fetchPolicy(): PolicyInfo =
-        PolicyClient(api).fetchPolicy(userPublicKey = publicKey)
+        PolicyClient(api).fetchPolicy(userPublicKey = publicKey, userKEMPublicKey = mlkemPublic)
 
     /** Re-signs the current policy with the profile key (policy changed). */
     suspend fun resignPolicy(policy: PolicyInfo): Registration =
@@ -915,13 +916,22 @@ class NetworkSession(
     }
 
     /** Sends our public key to a user who requested it. */
-    suspend fun respondToPubkeyRequest(requester: String, requestorPubkeyB64: String) {
+    suspend fun respondToPubkeyRequest(
+        requester: String,
+        requestorPubkeyB64: String,
+        requestorKEMB64: String? = null,
+    ) {
         val requestorEd = Encoding.base64Decode(requestorPubkeyB64)
         val requestorX25519 = CryptoService.x25519PublicKeyFromEd25519(requestorEd)
+        val requestorKEM = requestorKEMB64?.let {
+            runCatching { Encoding.base64Decode(it) }.getOrNull()
+                ?.takeIf { key -> key.size == CryptoService.MLKEM_PUBLIC_KEY_SIZE }
+        }
         val responseData = buildJsonObject {
             put("type", "pubkey_response")
             put("address", profile.address)
             put("sign_public_key", Encoding.base64Encode(publicKey))
+            put("kem_public_key", Encoding.base64Encode(mlkemPublic))
             put("key_thumbprint", CryptoService.thumbprint(publicKey))
             put("requestor_pubkey", requestorPubkeyB64)
         }.toString()
@@ -931,7 +941,11 @@ class NetworkSession(
             put("jws", CryptoService.createJws(seed, "", publicKey))
             put(
                 "jwe",
-                CryptoService.encryptJwe(responseData.toByteArray(Charsets.UTF_8), requestorX25519),
+                CryptoService.encryptJwe(
+                    responseData.toByteArray(Charsets.UTF_8),
+                    requestorX25519,
+                    requestorKEM,
+                ),
             )
             put("sender_address", profile.address)
             put("recipient_address", requester)
@@ -1120,6 +1134,9 @@ class NetworkSession(
             put("url", peer.apiUrl)
             if (!peer.address.isNullOrBlank()) put("address", peer.address)
             put("pubkey", Encoding.base64Encode(peerKey))
+            if (peer.nodeKEMPublicKey != null) {
+                put("kem_pubkey", Encoding.base64Encode(peer.nodeKEMPublicKey))
+            }
         }.toString()
         val response = api.post("merge", data, auth)
         return (response as? JsonObject)?.string("state_key")
@@ -1219,16 +1236,16 @@ class NetworkSession(
     }
 
     private fun encryptClientPayload(op: JsonObject): String =
-        CryptoService.encryptJwe(op.toString().toByteArray(Charsets.UTF_8), x25519Public)
+        CryptoService.encryptJwe(op.toString().toByteArray(Charsets.UTF_8), x25519Public, mlkemPublic)
 
     private fun decryptClientPayload(payload: String): JsonObject? {
         // The node wraps every payload with the user's key; the client may wrap
         // it once more (fm-app's client-side encryption, on by default).
         val nodeLayer = runCatching {
-            String(CryptoService.decryptJwe(payload, x25519Private), Charsets.UTF_8)
+            String(CryptoService.decryptJwe(payload, x25519Private, seed), Charsets.UTF_8)
         }.getOrElse { payload }
         val clientLayer = runCatching {
-            String(CryptoService.decryptJwe(nodeLayer, x25519Private), Charsets.UTF_8)
+            String(CryptoService.decryptJwe(nodeLayer, x25519Private, seed), Charsets.UTF_8)
         }.getOrNull() ?: nodeLayer
         return runCatching { json.parseToJsonElement(clientLayer).jsonObject }.getOrNull()
     }
@@ -2442,7 +2459,7 @@ class NetworkSession(
         }
 
         if (!jwe.isNullOrEmpty()) {
-            val plaintext = runCatching { CryptoService.decryptJwe(jwe, x25519Private) }.getOrNull()
+            val plaintext = runCatching { CryptoService.decryptJwe(jwe, x25519Private, seed) }.getOrNull()
                 ?: return Incoming.Ignored
             val decrypted = String(plaintext, Charsets.UTF_8)
             val inner = runCatching { json.parseToJsonElement(decrypted).jsonObject }.getOrNull()
@@ -2451,7 +2468,12 @@ class NetworkSession(
                     val address = inner.string("address")
                     val signKey = inner.string("sign_public_key")
                     if (address != null && signKey != null) {
-                        storePubkey(address, signKey, inner.string("key_thumbprint").orEmpty())
+                        storePubkey(
+                            address,
+                            signKey,
+                            inner.string("key_thumbprint").orEmpty(),
+                            inner.string("kem_public_key"),
+                        )
                     }
                     return Incoming.Internal
                 }
@@ -2459,7 +2481,11 @@ class NetworkSession(
                     val requester = inner.string("address")
                     val requestorPubkey = inner.string("requestor_pubkey")
                     if (requester != null && requestorPubkey != null) {
-                        handlePubkeyRequest(requester, requestorPubkey)
+                        handlePubkeyRequest(
+                            requester,
+                            requestorPubkey,
+                            inner.string("requestor_kem_key"),
+                        )
                     }
                     return Incoming.Internal
                 }
@@ -2541,29 +2567,50 @@ class NetworkSession(
         return Incoming.Stored
     }
 
-    private suspend fun handlePubkeyRequest(requester: String, requestorPubkeyB64: String) {
+    private suspend fun handlePubkeyRequest(
+        requester: String,
+        requestorPubkeyB64: String,
+        requestorKEMB64: String? = null,
+    ) {
         // The request is delivered by the node on behalf of the requester, so
         // the key belongs to that address; cache it for message verification.
         runCatching {
             val key = Encoding.base64Decode(requestorPubkeyB64)
-            storePubkey(requester, requestorPubkeyB64, CryptoService.thumbprint(key))
+            storePubkey(requester, requestorPubkeyB64, CryptoService.thumbprint(key), requestorKEMB64)
         }
         if (settingsFlag(META_AUTO_SEND_PUBKEY, default = false)) {
-            runCatching { respondToPubkeyRequest(requester, requestorPubkeyB64) }
+            runCatching { respondToPubkeyRequest(requester, requestorPubkeyB64, requestorKEMB64) }
             return
         }
         val pending = pendingPubkeyRequests().toMutableList()
         pending.removeAll { it.first == requester }
         pending += requester to requestorPubkeyB64
+        val kems = pendingPubkeyKEMs().toMutableMap()
+        kems.remove(requester)
+        if (!requestorKEMB64.isNullOrBlank()) kems[requester] = requestorKEMB64
         val array = buildJsonArray {
             pending.forEach { (address, pubkey) ->
                 add(buildJsonObject {
                     put("address", address)
                     put("requestor_pubkey", pubkey)
+                    kems[address]?.let { put("requestor_kem_key", it) }
                 })
             }
         }
         database.metaDao().put(MetaEntity(META_PENDING_PUBKEY_REQUESTS, array.toString()))
+    }
+
+    /** Pending request KEM keys keyed by address (stored inside the same JSON). */
+    private suspend fun pendingPubkeyKEMs(): Map<String, String> {
+        val raw = database.metaDao().get(META_PENDING_PUBKEY_REQUESTS) ?: return emptyMap()
+        val array = runCatching { json.parseToJsonElement(raw) as? JsonArray }.getOrNull()
+            ?: return emptyMap()
+        return array.mapNotNull { element ->
+            val obj = element as? JsonObject ?: return@mapNotNull null
+            val address = obj.string("address") ?: return@mapNotNull null
+            val kem = obj.string("requestor_kem_key") ?: return@mapNotNull null
+            address to kem
+        }.toMap()
     }
 
     /**
@@ -2663,13 +2710,17 @@ class NetworkSession(
         val recipientEd = runCatching { Encoding.base64Decode(key.signPublicKeyB64) }.getOrNull()
             ?: return null
         val recipientX25519 = CryptoService.x25519PublicKeyFromEd25519(recipientEd)
+        val recipientKEM = key.kemPublicKeyB64?.let {
+            runCatching { Encoding.base64Decode(it) }.getOrNull()
+                ?.takeIf { kem -> kem.size == CryptoService.MLKEM_PUBLIC_KEY_SIZE }
+        }
         return buildJsonObject {
             put("type", "netmail")
             put("data", "")
             put("jws", CryptoService.createJws(seed, "", publicKey))
             put(
                 "jwe",
-                CryptoService.encryptJwe(dataJson.toByteArray(Charsets.UTF_8), recipientX25519),
+                CryptoService.encryptJwe(dataJson.toByteArray(Charsets.UTF_8), recipientX25519, recipientKEM),
             )
             put("sender_address", profile.address)
             put("recipient_address", recipient)
@@ -2766,14 +2817,24 @@ class NetworkSession(
         )
     }
 
-    private suspend fun storePubkey(address: String, signPublicKeyB64: String, thumbprint: String) {
+    private suspend fun storePubkey(
+        address: String,
+        signPublicKeyB64: String,
+        thumbprint: String,
+        kemPublicKeyB64: String? = null,
+    ) {
         val key = runCatching { Encoding.base64Decode(signPublicKeyB64) }.getOrNull() ?: return
+        val existing = database.pubkeyDao().get(address)
+        val kem = kemPublicKeyB64
+            ?.takeIf { it.isNotBlank() }
+            ?: existing?.kemPublicKeyB64
         database.pubkeyDao().upsert(
             PubkeyEntity(
                 address = address,
                 signPublicKeyB64 = signPublicKeyB64,
                 thumbprint = thumbprint.ifEmpty { CryptoService.thumbprint(key) },
                 updatedAt = System.currentTimeMillis(),
+                kemPublicKeyB64 = kem,
             ),
         )
     }

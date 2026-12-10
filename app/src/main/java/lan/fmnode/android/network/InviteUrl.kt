@@ -3,7 +3,8 @@ package lan.fmnode.android.network
 import lan.fmnode.android.crypto.Encoding
 
 /**
- * Parsed QR invite: `<app-url>?pubkey=<base64url Ed25519>&voucher=<code>&address=<addr>`.
+ * Parsed QR invite:
+ * `<app-url>?pubkey=<base64url Ed25519>&kem=<base64url ML-KEM>&voucher=<code>&address=<addr>`.
  * The API endpoint is a sibling of the app directory (`…/app` -> `…/api`),
  * matching fm-app's appUrlToApiUrl.
  */
@@ -13,6 +14,7 @@ data class Invite(
     val nodePublicKey: ByteArray?,
     val voucher: String?,
     val address: String?,
+    val nodeKEMPublicKey: ByteArray? = null,
 ) {
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
@@ -21,7 +23,8 @@ data class Invite(
             apiUrl == other.apiUrl &&
             voucher == other.voucher &&
             address == other.address &&
-            (nodePublicKey?.contentEquals(other.nodePublicKey ?: ByteArray(0)) ?: (other.nodePublicKey == null))
+            (nodePublicKey?.contentEquals(other.nodePublicKey ?: ByteArray(0)) ?: (other.nodePublicKey == null)) &&
+            (nodeKEMPublicKey?.contentEquals(other.nodeKEMPublicKey ?: ByteArray(0)) ?: (other.nodeKEMPublicKey == null))
     }
 
     override fun hashCode(): Int = appUrl.hashCode()
@@ -53,12 +56,20 @@ object InviteParser {
                     null
                 }
             }
+            val kem = params["kem"]?.takeIf { it.isNotEmpty() }?.let {
+                try {
+                    Encoding.base64UrlDecode(it)
+                } catch (_: Exception) {
+                    null
+                }
+            }?.takeIf { it.size == 1184 }
             Invite(
                 appUrl = appUrl,
                 apiUrl = appUrlToApiUrl(appUrl),
                 nodePublicKey = pubkey,
                 voucher = params["voucher"]?.takeIf { it.isNotEmpty() },
                 address = params["address"]?.takeIf { it.isNotEmpty() },
+                nodeKEMPublicKey = kem,
             )
         } catch (_: Exception) {
             null

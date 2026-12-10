@@ -251,7 +251,7 @@ class NetworkSessionTest {
                 val name = entry["name"]?.jsonPrimitive?.content ?: return@mapNotNull null
                 val payload = entry["payload"]?.jsonPrimitive?.content ?: return@mapNotNull null
                 val text = runCatching {
-                    String(CryptoService.decryptJwe(payload, CryptoService.x25519PrivateKeyFromSeed(userSeed)))
+                    String(CryptoService.decryptJwe(payload, CryptoService.x25519PrivateKeyFromSeed(userSeed), userSeed))
                 }.getOrElse { payload }
                 name to Json.parseToJsonElement(text).jsonObject
             } ?: emptyList()
@@ -817,7 +817,7 @@ class NetworkSessionTest {
         for (payload in payloads) {
             assertTrue("payload ${payload.length} exceeds the policy", payload.length <= 1_048_576)
             val plaintext = String(
-                CryptoService.decryptJwe(payload, CryptoService.x25519PrivateKeyFromSeed(userSeed)),
+                CryptoService.decryptJwe(payload, CryptoService.x25519PrivateKeyFromSeed(userSeed), userSeed),
             )
             val part = Json.parseToJsonElement(plaintext).jsonObject
             if (part["op"]?.jsonPrimitive?.content == ClientSyncParts.PART) parts += part
@@ -1465,6 +1465,7 @@ class NetworkSessionTest {
             CryptoService.decryptJwe(
                 entry["payload"]!!.jsonPrimitive.content,
                 CryptoService.x25519PrivateKeyFromSeed(userSeed),
+                userSeed,
             ),
         ),
     ).jsonObject

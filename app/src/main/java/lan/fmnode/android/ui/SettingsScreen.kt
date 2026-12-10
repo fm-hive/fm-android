@@ -45,6 +45,7 @@ import lan.fmnode.android.network.ClientRefillStatus
 import lan.fmnode.android.network.ClientRefillUi
 import lan.fmnode.android.network.NetworkSession
 import lan.fmnode.android.network.NetworkSnapshot
+import lan.fmnode.android.network.nodeKEMPublicKeyFromPolicyJson
 import lan.fmnode.android.network.ProxyKind
 import lan.fmnode.android.network.ProxyMode
 import lan.fmnode.android.storage.ProfileEntity
@@ -520,10 +521,13 @@ private fun inviteUrl(profile: ProfileEntity): String {
     val pubkey = runCatching {
         Encoding.base64UrlEncode(Encoding.base64Decode(profile.publicKeyB64))
     }.getOrDefault("")
+    val kem = nodeKEMPublicKeyFromPolicyJson(profile.policyJson)
+        ?.let { Encoding.base64UrlEncode(it) }
     val separator = if (profile.appUrl.contains("?")) "&" else "?"
     return buildString {
         append(profile.appUrl)
         if (pubkey.isNotEmpty()) append(separator).append("pubkey=").append(pubkey)
+        if (!kem.isNullOrEmpty()) append('&').append("kem=").append(kem)
         if (profile.address.isNotBlank()) append('&').append("address=").append(profile.address)
     }
 }

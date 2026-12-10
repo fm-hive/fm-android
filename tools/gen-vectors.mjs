@@ -10,7 +10,9 @@
 import * as ed from '@noble/ed25519'
 import { x25519, ed25519 as edCurve } from '@noble/curves/ed25519.js'
 import { sha256, sha512 } from '@noble/hashes/sha2.js'
+import { hkdf } from '@noble/hashes/hkdf.js'
 import { chacha20poly1305 } from '@noble/ciphers/chacha.js'
+import { ml_kem768 } from '@noble/post-quantum/ml-kem.js'
 import { writeFileSync, mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
 
@@ -92,6 +94,54 @@ async function main() {
     await crypto.subtle.encrypt({ name: 'AES-GCM', iv: ksIv }, ksKey, ksSeed),
   )
 
+  // ---- Hybrid post-quantum JWE v2 (X25519 + ML-KEM-768) ----
+  const pqSeed = seeded(0x66)
+  const pqEdPub = await ed.getPublicKeyAsync(pqSeed)
+  const pqXPriv = edCurve.utils.toMontgomerySecret(pqSeed)
+  const pqXPub = edCurve.utils.toMontgomery(pqEdPub)
+  const mlkemSeed = hkdf(
+    sha256,
+    pqSeed.slice(0, 32),
+    new Uint8Array(32),
+    new TextEncoder().encode('fmnode/mlkem768/v1'),
+    64,
+  )
+  const mlkem = ml_kem768.keygen(mlkemSeed)
+  const kemRandomness = seeded(0x77)
+  const pqEphemeralSeed = seeded(0x88)
+  const pqEphemeral = x25519.keygen(pqEphemeralSeed)
+  const pqEphemeralShared = x25519.getSharedSecret(pqEphemeral.secretKey, pqXPub)
+  const encapsulated = ml_kem768.encapsulate(mlkem.publicKey, kemRandomness)
+  const pqNonce = seeded(0x99).slice(0, 12)
+  const pqPlaintext = '{"type":"netmail","body":"post-quantum hello"}'
+  const transcript = Buffer.concat([
+    Buffer.from('FM-JWE-v2'),
+    Buffer.from(pqEphemeral.publicKey),
+    Buffer.from(pqXPub),
+    Buffer.from(mlkem.publicKey),
+    Buffer.from(encapsulated.cipherText),
+    Buffer.from(pqNonce),
+  ])
+  const pqSalt = sha256(transcript)
+  const pqKey = hkdf(
+    sha256,
+    Buffer.concat([Buffer.from(pqEphemeralShared), Buffer.from(encapsulated.sharedSecret)]),
+    pqSalt,
+    new TextEncoder().encode('FM-JWE-v2 key'),
+    32,
+  )
+  const pqCiphertext = chacha20poly1305(pqKey, pqNonce, transcript)
+    .encrypt(new TextEncoder().encode(pqPlaintext))
+  const pqJweJson = JSON.stringify({
+    v: 2,
+    alg: 'X25519-MLKEM768-ChaCha20Poly1305',
+    ephemeral_public: b64url(pqEphemeral.publicKey),
+    mlkem_ciphertext: b64url(encapsulated.cipherText),
+    nonce: b64url(pqNonce),
+    ciphertext: b64url(pqCiphertext),
+  })
+  const pqJwe = b64url(new TextEncoder().encode(pqJweJson))
+
   const vectors = {
     seed: hex(seed),
     public_key: hex(publicKey),
@@ -114,6 +164,20 @@ async function main() {
       jwe_sha256: jweSha256,
       data_json: dataJson,
       data_sha256: dataSha256,
+    },
+    pq: {
+      recipient_seed: hex(pqSeed),
+      recipient_ed_public_key: hex(pqEdPub),
+      recipient_x_public_key: hex(pqXPub),
+      recipient_x_private_key: hex(pqXPriv),
+      mlkem_seed: hex(mlkemSeed),
+      mlkem_public_key: hex(mlkem.publicKey),
+      mlkem_randomness: hex(kemRandomness),
+      ephemeral_seed: hex(pqEphemeralSeed),
+      ephemeral_public_key: hex(pqEphemeral.publicKey),
+      nonce: hex(pqNonce),
+      plaintext: pqPlaintext,
+      token: pqJwe,
     },
     keystore: {
       password: ksPassword,

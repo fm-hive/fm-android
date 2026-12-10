@@ -86,6 +86,8 @@ data class PubkeyEntity(
     val signPublicKeyB64: String,
     val thumbprint: String,
     val updatedAt: Long,
+    /** ML-KEM-768 public key (base64, standard alphabet); null for legacy peers. */
+    val kemPublicKeyB64: String? = null,
 )
 
 /** Queued outgoing message (raw data, signed at send time). */
@@ -487,7 +489,7 @@ interface MetaDao {
         BlogPostEntity::class,
         NetmailFolderEntity::class,
     ],
-    version = 4,
+    version = 5,
     exportSchema = true,
 )
 abstract class ProfileDatabase : RoomDatabase() {
@@ -570,6 +572,13 @@ abstract class ProfileDatabase : RoomDatabase() {
                 )
                 db.execSQL("DROP TABLE messages")
                 db.execSQL("ALTER TABLE messages_new RENAME TO messages")
+            }
+        }
+
+        /** ML-KEM-768 public keys of other participants (post-quantum netmail). */
+        val MIGRATION_4_5 = object : androidx.room.migration.Migration(4, 5) {
+            override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE pubkey_cache ADD COLUMN kemPublicKeyB64 TEXT")
             }
         }
     }

@@ -90,6 +90,7 @@ class NetworkManager(
     suspend fun fetchPolicy(invite: Invite): PolicyInfo {
         val api = apiFactory(invite.apiUrl)
         invite.nodePublicKey?.let { api.setNodeEd25519PublicKey(it) }
+        api.setNodeKEMPublicKey(invite.nodeKEMPublicKey)
         return PolicyClient(api).fetchPolicy(userPublicKey = null)
     }
 
@@ -115,7 +116,9 @@ class NetworkManager(
 
         val api = apiFactory(invite.apiUrl)
         api.setNodeEd25519PublicKey(Encoding.base64Decode(policy.nodeSigPkey))
+        api.setNodeKEMPublicKey(policy.nodeKEMPublicKey ?: invite.nodeKEMPublicKey)
         api.responseDecryptionKey = CryptoService.x25519PrivateKeyFromSeed(seedBytes)
+        api.responseDecryptionSeed = seedBytes
         val registration = PolicyClient(api).acceptPolicy(
             policy = policy,
             seed = seedBytes,
@@ -276,9 +279,14 @@ class NetworkManager(
         val publicKey = CryptoService.publicKeyFromSeed(seed)
         val api = apiFactory(invite.apiUrl)
         invite.nodePublicKey?.let { api.setNodeEd25519PublicKey(it) }
+        api.setNodeKEMPublicKey(invite.nodeKEMPublicKey)
         api.responseDecryptionKey = CryptoService.x25519PrivateKeyFromSeed(seed)
+        api.responseDecryptionSeed = seed
 
-        val policy = PolicyClient(api).fetchPolicy(userPublicKey = publicKey)
+        val policy = PolicyClient(api).fetchPolicy(
+            userPublicKey = publicKey,
+            userKEMPublicKey = CryptoService.mlkemPublicKeyFromSeed(seed),
+        )
         val jwsPayload = buildJsonObject {
             put("address", profile.address)
             put("node_address", address)
@@ -323,7 +331,9 @@ class NetworkManager(
         // The key must be a real 32-byte Ed25519 key, not merely decodable.
         val nodeKey = runCatching { Encoding.base64Decode(profile.nodePublicKeyB64) }.getOrNull()
         if (nodeKey != null && nodeKey.size == 32) api.setNodeEd25519PublicKey(nodeKey)
+        api.setNodeKEMPublicKey(nodeKEMPublicKeyFromPolicyJson(profile.policyJson))
         api.responseDecryptionKey = CryptoService.x25519PrivateKeyFromSeed(seed)
+        api.responseDecryptionSeed = seed
         val profileDb = withContext(Dispatchers.IO) { vault.profileDatabase(profile.id) }
         return NetworkSession(profile, profileDb, api, seed)
     }

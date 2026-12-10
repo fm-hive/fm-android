@@ -74,8 +74,15 @@ class FmApiClient(
     var nodeX25519PublicKey: ByteArray? = null
         private set
 
+    /** Node ML-KEM-768 key used for hybrid envelopes (null for legacy nodes). */
+    var nodeKEMPublicKey: ByteArray? = null
+        private set
+
     /** User X25519 private key used to decrypt JWE responses of this profile. */
     var responseDecryptionKey: ByteArray? = null
+
+    /** User Ed25519 seed used to reproduce the ML-KEM key for JWE v2 responses. */
+    var responseDecryptionSeed: ByteArray? = null
 
     fun setBaseUrl(url: String) {
         baseUrl = url.trimEnd('/')
@@ -84,6 +91,10 @@ class FmApiClient(
     fun setNodeEd25519PublicKey(key: ByteArray?) {
         nodeEd25519PublicKey = key
         nodeX25519PublicKey = key?.let { CryptoService.x25519PublicKeyFromEd25519(it) }
+    }
+
+    fun setNodeKEMPublicKey(key: ByteArray?) {
+        nodeKEMPublicKey = key?.takeIf { it.size == CryptoService.MLKEM_PUBLIC_KEY_SIZE }
     }
 
     /** Builds the envelope JSON exactly as fm-app does (the signed carrier). */
@@ -98,7 +109,7 @@ class FmApiClient(
             """{"request":"$request","data":$dataJson}"""
         }
         val jwe = nodeX25519PublicKey?.let {
-            CryptoService.encryptJwe(control.toByteArray(Charsets.UTF_8), it)
+            CryptoService.encryptJwe(control.toByteArray(Charsets.UTF_8), it, nodeKEMPublicKey)
         }
         val carrier = jwe ?: control
         val jws = auth?.let {
@@ -293,7 +304,7 @@ class FmApiClient(
             val key = responseDecryptionKey
                 ?: throw FmApiException(0, "response is encrypted and no user key is available")
             val plaintext = try {
-                CryptoService.decryptJwe(jwe, key)
+                CryptoService.decryptJwe(jwe, key, responseDecryptionSeed)
             } catch (e: Exception) {
                 AppLog.error(
                     LogCategory.NETWORK,

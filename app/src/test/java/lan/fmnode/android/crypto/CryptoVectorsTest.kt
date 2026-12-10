@@ -24,6 +24,7 @@ class CryptoVectorsTest {
     private val jws = vectors["jws"]!!.jsonObject
     private val jwe = vectors["jwe"]!!.jsonObject
     private val envelope = vectors["envelope"]!!.jsonObject
+    private val pq = vectors["pq"]!!.jsonObject
 
     private fun objString(obj: kotlinx.serialization.json.JsonObject, name: String): String =
         obj[name]!!.jsonPrimitive.content
@@ -106,6 +107,47 @@ class CryptoVectorsTest {
         val plaintext = """{"request":"policy"}""".toByteArray()
         val token = CryptoService.encryptJwe(plaintext, recipientXPub)
         assertArrayEquals(plaintext, CryptoService.decryptJwe(token, recipientXPriv))
+    }
+
+    @Test
+    fun `ML-KEM key derivation matches fm-go and fm-app`() {
+        val seed = objHex(pq, "recipient_seed")
+        assertArrayEquals(objHex(pq, "mlkem_seed"), CryptoService.deriveMlkemSeed(seed))
+        assertArrayEquals(objHex(pq, "mlkem_public_key"), CryptoService.mlkemPublicKeyFromSeed(seed))
+    }
+
+    @Test
+    fun `deterministic hybrid JWE v2 encryption matches fm-app`() {
+        val token = CryptoService.encryptJweV2Deterministic(
+            plaintext = objString(pq, "plaintext").toByteArray(Charsets.UTF_8),
+            recipientX25519PublicKey = objHex(pq, "recipient_x_public_key"),
+            recipientKEMPublicKey = objHex(pq, "mlkem_public_key"),
+            ephemeralSeed = objHex(pq, "ephemeral_seed"),
+            nonce = objHex(pq, "nonce"),
+            kemRandomness = objHex(pq, "mlkem_randomness"),
+        )
+        assertEquals(objString(pq, "token"), token)
+    }
+
+    @Test
+    fun `hybrid JWE v2 decrypts with the recipient seed`() {
+        val plaintext = CryptoService.decryptJwe(
+            objString(pq, "token"),
+            objHex(pq, "recipient_x_private_key"),
+            objHex(pq, "recipient_seed"),
+        )
+        assertEquals(objString(pq, "plaintext"), String(plaintext, Charsets.UTF_8))
+    }
+
+    @Test
+    fun `hybrid JWE v2 round trip uses a fresh ML-KEM encapsulation`() {
+        val seed = objHex(pq, "recipient_seed")
+        val xPrivate = objHex(pq, "recipient_x_private_key")
+        val xPublic = objHex(pq, "recipient_x_public_key")
+        val kemPublic = objHex(pq, "mlkem_public_key")
+        val plaintext = "round-trip".toByteArray()
+        val token = CryptoService.encryptJwe(plaintext, xPublic, kemPublic)
+        assertArrayEquals(plaintext, CryptoService.decryptJwe(token, xPrivate, seed))
     }
 
     @Test
