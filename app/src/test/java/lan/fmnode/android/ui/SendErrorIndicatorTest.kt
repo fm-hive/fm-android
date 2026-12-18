@@ -182,6 +182,21 @@ class SendErrorIndicatorTest {
     }
 
     @Test
+    fun `recreated view model restores an unlocked session instead of showing unlock`() =
+        kotlinx.coroutines.runBlocking {
+            response = emptySendReceive()
+            val vm = viewModel()
+            val state = withTimeout(10_000) {
+                vm.state.first { it.activeProfile?.address == ":0:1" && it.screen == AppScreen.Echoes }
+            }
+
+            assertTrue(state.unlocked)
+            assertEquals(":0:1", state.activeProfile?.address)
+            assertEquals(AppScreen.Echoes, state.screen)
+            vm.lock()
+        }
+
+    @Test
     fun `node rejection becomes a send error in the ui state`() = kotlinx.coroutines.runBlocking {
         response = emptySendReceive()
         val vm = viewModel()

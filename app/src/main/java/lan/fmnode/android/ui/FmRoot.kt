@@ -20,30 +20,31 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.PlaylistAdd
 import androidx.compose.material.icons.automirrored.filled.Reply
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.AddReaction
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.AttachFile
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Edit
-import androidx.compose.material.icons.filled.Explore
-import androidx.compose.material.icons.filled.Checklist
 import androidx.compose.material.icons.filled.Forward
 import androidx.compose.material.icons.filled.Gavel
-import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.EmojiEmotions
 import androidx.compose.material.icons.filled.HowToVote
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Badge
 import androidx.compose.material3.Button
@@ -68,14 +69,19 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.SubcomposeLayout
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -100,8 +106,14 @@ data class FeedSettingsCallbacks(
     val onShowServiceMessages: (Boolean) -> Unit = {},
     /** Opens the diagnostics/log screen from Settings. */
     val onOpenLogs: () -> Unit = {},
+    /** Fully visible messages of an echo/folder became read (#72). */
+    val onMessagesRead: (String, List<String>) -> Unit = { _, _ -> },
+    /** Per-network checkbox "show conferences in the common list" (#75). */
+    val onSetShowInCommonList: (String, Boolean) -> Unit = { _, _ -> },
     /** Opens the combined export/import page from Settings (#57). */
     val onOpenDataTransfer: () -> Unit = {},
+    /** Leaves Settings and returns to the screen it was opened from. */
+    val onCloseSettings: () -> Unit = {},
     /**
      * Global network/proxy settings (#50). Nested here to keep the already
      * large [FmRoot] signature below the JVM method-parameter limit.
@@ -109,6 +121,20 @@ data class FeedSettingsCallbacks(
     val networkSettings: NetworkSettingsCallbacks = NetworkSettingsCallbacks(),
     /** Multi-device mailbox refill controls (#56). */
     val clientSync: ClientSyncCallbacks = ClientSyncCallbacks(),
+    /** Per-echo local notification editor. */
+    val echoNotifications: EchoNotificationCallbacks = EchoNotificationCallbacks(),
+    /** Local notification mode/interval controls in Settings. */
+    val notificationSettings: NotificationSettingsCallbacks = NotificationSettingsCallbacks(),
+)
+
+/** Echo composer callbacks, grouped to keep [FmRoot] under the JVM limit. */
+data class ComposeCallbacks(
+    val onBack: () -> Unit = {},
+    val onSubject: (String) -> Unit = {},
+    val onTo: (String) -> Unit = {},
+    val onBody: (String) -> Unit = {},
+    val onAnnouncement: (Boolean) -> Unit = {},
+    val onSend: () -> Unit = {},
 )
 
 /**
@@ -119,6 +145,19 @@ data class FeedSettingsCallbacks(
 data class EchoActionsCallbacks(
     val onDeleteEchoGroup: (String) -> Unit = {},
     val onDeleteEchoLocalCopy: (String) -> Unit = {},
+)
+
+/** Per-echo notification editor callbacks (kept out of the flat signature). */
+data class EchoNotificationCallbacks(
+    val onOpen: () -> Unit = {},
+    val onClose: () -> Unit = {},
+    val onEnabled: (Boolean) -> Unit = {},
+    val onAny: (Boolean) -> Unit = {},
+    val onToMe: (Boolean) -> Unit = {},
+    val onMyThreads: (Boolean) -> Unit = {},
+    val onAddUser: (ContactUi) -> Unit = {},
+    val onRemoveUser: (String) -> Unit = {},
+    val onSave: () -> Unit = {},
 )
 
 @Composable
@@ -156,11 +195,7 @@ fun FmRoot(
     onSaveBlogPost: () -> Unit = {},
     onBackFromBlogCompose: () -> Unit = {},
     onOpenCompose: () -> Unit = {},
-    onBackFromCompose: () -> Unit = {},
-    onComposeSubject: (String) -> Unit = {},
-    onComposeBody: (String) -> Unit = {},
-    onComposeAnnouncement: (Boolean) -> Unit = {},
-    onSendCompose: () -> Unit = {},
+    compose: ComposeCallbacks = ComposeCallbacks(),
     onOpenNetmail: () -> Unit = {},
     onOpenSettings: () -> Unit = {},
     onNetmailFolder: (String) -> Unit = {},
@@ -181,7 +216,6 @@ fun FmRoot(
     onNetmailBody: (String) -> Unit = {},
     onSendNetmail: () -> Unit = {},
     onSelectEchoTab: () -> Unit = {},
-    onDeleteActiveNetwork: () -> Unit = {},
     onImportKeys: () -> Unit = {},
     onImportPassword: (String) -> Unit = {},
     onCancelImport: () -> Unit = {},
@@ -276,7 +310,7 @@ fun FmRoot(
     onDismissVoucher: () -> Unit = {},
     onOpenEchoBrowser: () -> Unit = {},
     onCloseEchoBrowser: () -> Unit = {},
-    onToggleSubscription: (String, Boolean) -> Unit = { _, _ -> },
+    onToggleSubscription: (String, String, Boolean) -> Unit = { _, _, _ -> },
     onAcceptPolicyResign: () -> Unit = {},
     onCancelPolicyResign: () -> Unit = {},
     onReactMessage: (MessageUi, String) -> Unit = { _, _ -> },
@@ -342,7 +376,6 @@ fun FmRoot(
     onForwardSelected: () -> Unit = {},
     onOpenMessage: (MessageUi) -> Unit = {},
     onBackFromMessage: () -> Unit = {},
-    onChangeMessageView: (EchoMessageView) -> Unit = {},
     onBackToRoot: () -> Unit = {},
     onDismissSendErrors: () -> Unit = {},
     onDismissAddressNotice: () -> Unit = {},
@@ -363,7 +396,7 @@ fun FmRoot(
             AppScreen.AddNetwork -> onCloseAddNetwork()
             AppScreen.Echoes -> onBackToRoot()
             AppScreen.Echo -> onBackFromEcho()
-            AppScreen.Compose -> onBackFromCompose()
+            AppScreen.Compose -> compose.onBack()
             AppScreen.MessageDetail -> onBackFromMessage()
             AppScreen.Blog -> onBackFromBlog()
             AppScreen.BlogCompose -> onBackFromBlogCompose()
@@ -379,7 +412,7 @@ fun FmRoot(
             AppScreen.Logs -> onOpenSettings()
             AppScreen.DataTransfer -> onOpenSettings()
             AppScreen.ClientContainers -> feedSettings.clientSync.onCloseContainers()
-            AppScreen.Settings -> onSelectEchoTab()
+            AppScreen.Settings -> feedSettings.onCloseSettings()
         }
     }
     if (state.logoutDialog) {
@@ -590,6 +623,7 @@ fun FmRoot(
             unlocking = state.autoUnlocking,
             onRemember = onRememberPassword,
             onUnlock = onUnlock,
+            onSettings = onOpenSettings,
         )
         AppScreen.Networks -> NetworksScreen(
             profiles = state.profiles,
@@ -599,6 +633,9 @@ fun FmRoot(
             onAdd = onOpenAddNetwork,
             onSelect = onSelectProfile,
             onDelete = onDeleteProfile,
+            onSettings = onOpenSettings,
+            showInCommon = state.networks.associate { it.profileId to it.showInCommonList },
+            onToggleShowInCommon = feedSettings.onSetShowInCommonList,
         )
         AppScreen.AddNetwork -> AddNetworkScreen(
             state = state.add,
@@ -614,6 +651,7 @@ fun FmRoot(
             onImportPassword = onImportPassword,
             onCancelImport = onCancelImport,
             onScanQr = onOpenScanner,
+            onSettings = onOpenSettings,
         )
         AppScreen.Echoes -> EchoesListScreen(
             title = state.networkName.ifBlank { stringResource(R.string.app_name) },
@@ -621,7 +659,6 @@ fun FmRoot(
             syncing = state.syncing,
             error = state.syncError,
             onRefresh = onRefresh,
-            onNetworks = onOpenNetworks,
             onLock = onLock,
             onLogout = onRequestLogout,
             onSelectEcho = onSelectEcho,
@@ -675,21 +712,22 @@ fun FmRoot(
                 showTearline = state.showTearline,
                 showServiceMessages = state.showServiceMessages,
                 onShowServiceMessages = feedSettings.onShowServiceMessages,
-                messageView = state.messageView,
-                onChangeMessageView = onChangeMessageView,
                 onOpenMessage = onOpenMessage,
                 sendErrors = state.sendErrors,
                 onDismissSendErrors = onDismissSendErrors,
                 onOpenRules = onOpenRulesEditor,
+                onNotifications = feedSettings.echoNotifications.onOpen,
                 onOpenVote = onOpenVoteCompose,
                 onOpenElection = onStartElection,
                 onVote = onFeedVote,
                 canUnsubscribe = echo != null && echo.subscribed && !networkNews,
                 onUnsubscribe = {
-                    if (echo != null) onToggleSubscription(echo.name, false)
+                    if (echo != null) onToggleSubscription(state.activeId.orEmpty(), echo.name, false)
                     onBackFromEcho()
                 },
                 onDeleteLocalCopy = { echo?.let { echoActions.onDeleteEchoLocalCopy(it.name) } },
+                onMessagesRead = { ids -> feedSettings.onMessagesRead(echo?.name.orEmpty(), ids) },
+                onReplyNetmail = onReplyNetmailMessage,
             )
         }
         AppScreen.MessageDetail -> MessageDetailScreen(
@@ -738,14 +776,16 @@ fun FmRoot(
         AppScreen.Compose -> EchoComposeScreen(
             echoName = state.selectedEcho?.name ?: "",
             state = state.compose,
+            mentionContacts = state.mentionContacts,
             announcementAllowed = state.selectedEcho?.let {
                 EchoPermissions.announcementsEnabled(it.rulesText)
             } == true,
-            onBack = onBackFromCompose,
-            onSubject = onComposeSubject,
-            onBody = onComposeBody,
-            onAnnouncement = onComposeAnnouncement,
-            onSend = onSendCompose,
+            onBack = compose.onBack,
+            onSubject = compose.onSubject,
+            onTo = compose.onTo,
+            onBody = compose.onBody,
+            onAnnouncement = compose.onAnnouncement,
+            onSend = compose.onSend,
             onAttachFiles = onAttachFiles,
             onRemoveAttachment = onRemoveAttachment,
             onTagline = onComposeTagline,
@@ -796,6 +836,7 @@ fun FmRoot(
             onSettings = onOpenSettings,
             onLock = onLock,
             onLogout = onRequestLogout,
+            onMessagesRead = { ids -> feedSettings.onMessagesRead(NETMAIL_ECHO, ids) },
         )
         AppScreen.NetmailDetail -> NetmailDetailScreen(
             message = state.selectedNetmail,
@@ -807,6 +848,7 @@ fun FmRoot(
         )
         AppScreen.NetmailCompose -> NetmailComposeScreen(
             state = state.netmailCompose,
+            mentionContacts = state.mentionContacts,
             onBack = onBackFromNetmailCompose,
             onRecipient = onNetmailRecipient,
             onSubject = onNetmailSubject,
@@ -844,7 +886,7 @@ fun FmRoot(
             onDelete = onDeleteOutbox,
         )
         AppScreen.EchoBrowser -> EchoBrowserScreen(
-            echoes = state.allEchoes.filter { !it.isBlog },
+            groups = state.echoBrowserGroups,
             onBack = onCloseEchoBrowser,
             onToggle = onToggleSubscription,
             onCreateLocal = onCreateEchoDialog,
@@ -876,7 +918,7 @@ fun FmRoot(
         AppScreen.Settings -> SettingsScreen(
             profile = state.activeProfile,
             networkName = state.networkName,
-            onDeleteNetwork = onDeleteActiveNetwork,
+            onOpenNetworks = onOpenNetworks,
             onEchoes = onSelectEchoTab,
             onNetmail = onOpenNetmail,
             onOpenDataTransfer = feedSettings.onOpenDataTransfer,
@@ -899,6 +941,12 @@ fun FmRoot(
             showTearline = state.showTearline,
             onTagline = onTagline,
             onShowTearline = feedSettings.onShowTearline,
+            notifications = feedSettings.notificationSettings.copy(
+                mode = state.notificationMode,
+                intervalMinutes = state.notificationIntervalMinutes,
+                pollSeconds = state.notificationPollSeconds,
+                unifiedPush = state.unifiedPushStatus,
+            ),
             allowSendingWithoutRateLimit = state.allowSendingWithoutRateLimit,
             onAllowSendingWithoutRateLimit = onAllowSendingWithoutRateLimit,
             voucherEnabled = state.voucherEnabled,
@@ -919,6 +967,7 @@ fun FmRoot(
             onAutoSendPubkey = onAutoSendPubkey,
             onLock = onLock,
             onLogout = onRequestLogout,
+            onBack = feedSettings.onCloseSettings,
         )
     }
     if (state.recoveryDialog) {
@@ -929,6 +978,20 @@ fun FmRoot(
             onUrlChange = onRecoveryUrl,
             onConfirm = onSubmitRecovery,
             onDismiss = onCloseRecovery,
+        )
+    }
+    state.echoNotifications?.let { rule ->
+        EchoNotificationDialog(
+            rule = rule,
+            contacts = state.mentionContacts,
+            onEnabled = feedSettings.echoNotifications.onEnabled,
+            onAny = feedSettings.echoNotifications.onAny,
+            onToMe = feedSettings.echoNotifications.onToMe,
+            onMyThreads = feedSettings.echoNotifications.onMyThreads,
+            onAddUser = feedSettings.echoNotifications.onAddUser,
+            onRemoveUser = feedSettings.echoNotifications.onRemoveUser,
+            onSave = feedSettings.echoNotifications.onSave,
+            onDismiss = feedSettings.echoNotifications.onClose,
         )
     }
 }
@@ -985,10 +1048,20 @@ fun UnlockScreen(
     unlocking: Boolean = false,
     onRemember: (Boolean) -> Unit = {},
     onUnlock: (String) -> Unit,
+    onSettings: () -> Unit = {},
 ) {
     var password by remember { mutableStateOf("") }
     Scaffold(
-        topBar = { CenterAlignedTopAppBar(title = { Text(stringResource(R.string.app_name)) }) },
+        topBar = {
+            CenterAlignedTopAppBar(
+                title = { Text(stringResource(R.string.app_name)) },
+                actions = {
+                    IconButton(onClick = onSettings) {
+                        Icon(Icons.Default.Settings, contentDescription = stringResource(R.string.settings_tab))
+                    }
+                },
+            )
+        },
     ) { padding ->
         Column(
             modifier = Modifier
@@ -1045,6 +1118,11 @@ fun UnlockScreen(
                     style = MaterialTheme.typography.bodyMedium,
                 )
             }
+            Text(
+                text = stringResource(R.string.notification_password_warning),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
             if (error != null) {
                 Spacer(Modifier.height(8.dp))
                 Text(errorText(error), color = MaterialTheme.colorScheme.error)
@@ -1076,6 +1154,9 @@ fun NetworksScreen(
     onAdd: () -> Unit,
     onSelect: (String) -> Unit,
     onDelete: (String) -> Unit,
+    onSettings: () -> Unit = {},
+    showInCommon: Map<String, Boolean> = emptyMap(),
+    onToggleShowInCommon: (String, Boolean) -> Unit = { _, _ -> },
 ) {
     Scaffold(
         topBar = {
@@ -1086,6 +1167,11 @@ fun NetworksScreen(
                         IconButton(onClick = onBack) {
                             Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = stringResource(R.string.back))
                         }
+                    }
+                },
+                actions = {
+                    IconButton(onClick = onSettings) {
+                        Icon(Icons.Default.Settings, contentDescription = stringResource(R.string.settings_tab))
                     }
                 },
             )
@@ -1127,7 +1213,9 @@ fun NetworksScreen(
                 ProfileCard(
                     profile = profile,
                     active = profile.id == activeId,
+                    showInCommon = showInCommon[profile.id] ?: true,
                     onSelect = { onSelect(profile.id) },
+                    onToggleShowInCommon = { checked -> onToggleShowInCommon(profile.id, checked) },
                     onDelete = { onDelete(profile.id) },
                 )
             }
@@ -1139,7 +1227,9 @@ fun NetworksScreen(
 private fun ProfileCard(
     profile: ProfileEntity,
     active: Boolean,
+    showInCommon: Boolean,
     onSelect: () -> Unit,
+    onToggleShowInCommon: (Boolean) -> Unit,
     onDelete: () -> Unit,
 ) {
     Card(
@@ -1170,6 +1260,21 @@ private fun ProfileCard(
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { onToggleShowInCommon(!showInCommon) },
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Checkbox(
+                        checked = showInCommon,
+                        onCheckedChange = onToggleShowInCommon,
+                    )
+                    Text(
+                        text = stringResource(R.string.networks_show_in_common),
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
             }
             if (active) {
                 AssistChip(onClick = onSelect, label = { Text(stringResource(R.string.active)) })
@@ -1200,6 +1305,7 @@ fun AddNetworkScreen(
     onImportPassword: (String) -> Unit,
     onCancelImport: () -> Unit,
     onScanQr: () -> Unit,
+    onSettings: () -> Unit = {},
 ) {
     if (state.awaitingImportPassword) {
         ImportPasswordDialog(
@@ -1216,6 +1322,11 @@ fun AddNetworkScreen(
                 navigationIcon = {
                     IconButton(onClick = onBack) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = stringResource(R.string.back))
+                    }
+                },
+                actions = {
+                    IconButton(onClick = onSettings) {
+                        Icon(Icons.Default.Settings, contentDescription = stringResource(R.string.settings_tab))
                     }
                 },
             )
@@ -1357,7 +1468,6 @@ fun EchoesListScreen(
     syncing: Boolean,
     error: UiError?,
     onRefresh: () -> Unit,
-    onNetworks: () -> Unit,
     onLock: () -> Unit,
     onLogout: () -> Unit,
     onSelectEcho: (String) -> Unit,
@@ -1413,24 +1523,20 @@ fun EchoesListScreen(
                         Spacer(Modifier.width(8.dp))
                     }
                     IconButton(onClick = onBrowseEchoes) {
-                        Icon(Icons.Default.Explore, contentDescription = stringResource(R.string.browse_echoes))
+                        Icon(Icons.AutoMirrored.Filled.PlaylistAdd, contentDescription = stringResource(R.string.subscriptions_title))
                     }
                     IconButton(onClick = onSearch) {
                         Icon(Icons.Default.Search, contentDescription = stringResource(R.string.search_title))
                     }
-                    IconButton(onClick = onProtocols) {
-                        Icon(Icons.Default.HowToVote, contentDescription = stringResource(R.string.protocols_title))
-                    }
-                    IconButton(onClick = onOpenEchoGroups) {
-                        Icon(Icons.Default.Checklist, contentDescription = stringResource(R.string.echo_groups_title))
-                    }
                     IconButton(onClick = onRefresh) {
                         Icon(Icons.Default.Refresh, contentDescription = stringResource(R.string.refresh))
                     }
-                    IconButton(onClick = onNetworks) {
-                        Icon(Icons.Default.Edit, contentDescription = stringResource(R.string.networks_title))
-                    }
-                    AppMenu(onLock = onLock, onLogout = onLogout)
+                    EchoesAppMenu(
+                        onProtocols = onProtocols,
+                        onOpenEchoGroups = onOpenEchoGroups,
+                        onLock = onLock,
+                        onLogout = onLogout,
+                    )
                 },
             )
         },
@@ -1459,13 +1565,22 @@ fun EchoesListScreen(
                 )
             }
             // Several networks of the vault are listed as separate groups (#15).
-            val groups = if (networks.size > 1) networks else emptyList()
-            val activeGroup = networks.firstOrNull { it.profileId == activeId }
+            // Networks hidden on the Networks screen are excluded (#75).
+            val visibleNetworks = networks.filter { it.showInCommonList }
+            val groups = if (visibleNetworks.size > 1) visibleNetworks else emptyList()
+            val activeGroup = visibleNetworks.firstOrNull { it.profileId == activeId }
             // With one network the list stays flat; its group may be filled
             // before the active-session flow emits, so use the active profile's
             // cache first and only then the live echo list (#28).
+            val flatGroup = when {
+                groups.isNotEmpty() -> null
+                activeGroup != null -> activeGroup
+                visibleNetworks.isNotEmpty() -> visibleNetworks.first()
+                networks.isNotEmpty() -> null
+                else -> null
+            }
             val flat = if (groups.isEmpty()) {
-                activeGroup?.echoes ?: networks.firstOrNull()?.echoes ?: echoes
+                flatGroup?.echoes ?: if (networks.isEmpty()) echoes else emptyList()
             } else {
                 emptyList()
             }
@@ -1498,11 +1613,18 @@ fun EchoesListScreen(
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     if (groups.isEmpty()) {
+                    val flatProfileId = flatGroup?.profileId ?: activeId
                     EchoItems(
                         echoes = flat,
                         echoGroups = echoGroups,
-                        keyPrefix = activeId ?: "echo",
-                        onSelect = { onSelectEcho(it.name) },
+                        keyPrefix = flatProfileId ?: "echo",
+                        onSelect = { echo ->
+                            if (flatGroup != null && flatGroup.profileId != activeId) {
+                                onSelectEchoInNetwork(flatGroup.profileId, echo.name)
+                            } else {
+                                onSelectEcho(echo.name)
+                            }
+                        },
                         onDeleteGroup = { groupToDelete = it },
                     )
                 } else {
@@ -1687,6 +1809,62 @@ private fun NoticeBanner(
     }
 }
 
+/** Overflow menu of the Echoes screen: echo actions plus lock/logout (#75). */
+@Composable
+private fun EchoesAppMenu(
+    onProtocols: () -> Unit,
+    onOpenEchoGroups: () -> Unit,
+    onLock: () -> Unit,
+    onLogout: () -> Unit,
+) {
+    var expanded by remember { mutableStateOf(false) }
+    var confirmLock by remember { mutableStateOf(false) }
+    if (confirmLock) {
+        LockConfirmDialog(
+            onConfirm = {
+                confirmLock = false
+                onLock()
+            },
+            onDismiss = { confirmLock = false },
+        )
+    }
+    Box {
+        IconButton(onClick = { expanded = true }) {
+            Icon(Icons.Default.MoreVert, contentDescription = stringResource(R.string.more))
+        }
+        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+            DropdownMenuItem(
+                text = { Text(stringResource(R.string.protocols_title)) },
+                onClick = {
+                    expanded = false
+                    onProtocols()
+                },
+            )
+            DropdownMenuItem(
+                text = { Text(stringResource(R.string.echo_groups_title)) },
+                onClick = {
+                    expanded = false
+                    onOpenEchoGroups()
+                },
+            )
+            DropdownMenuItem(
+                text = { Text(stringResource(R.string.lock)) },
+                onClick = {
+                    expanded = false
+                    confirmLock = true
+                },
+            )
+            DropdownMenuItem(
+                text = { Text(stringResource(R.string.logout)) },
+                onClick = {
+                    expanded = false
+                    onLogout()
+                },
+            )
+        }
+    }
+}
+
 /** Toolbar overflow with the exit actions (#3). */
 @Composable
 fun AppMenu(onLock: () -> Unit, onLogout: () -> Unit) {
@@ -1800,18 +1978,19 @@ fun EchoConversationScreen(
     /** List protocol/service messages in the feed (#46). */
     showServiceMessages: Boolean = false,
     onShowServiceMessages: (Boolean) -> Unit = {},
-    messageView: EchoMessageView = EchoMessageView.All,
-    onChangeMessageView: (EchoMessageView) -> Unit = {},
     onOpenMessage: (MessageUi) -> Unit = {},
     sendErrors: List<String> = emptyList(),
     onDismissSendErrors: () -> Unit = {},
     onOpenRules: () -> Unit = {},
+    onNotifications: () -> Unit = {},
     onOpenVote: () -> Unit = {},
     onOpenElection: () -> Unit = {},
     onVote: (VoteCardUi, String) -> Unit = { _, _ -> },
     canUnsubscribe: Boolean = false,
     onUnsubscribe: () -> Unit = {},
     onDeleteLocalCopy: () -> Unit = {},
+    onMessagesRead: (List<String>) -> Unit = {},
+    onReplyNetmail: (MessageUi) -> Unit = {},
 ) {
     var versionsMessage by remember { mutableStateOf<MessageUi?>(null) }
     var menuExpanded by remember { mutableStateOf(false) }
@@ -1857,14 +2036,6 @@ fun EchoConversationScreen(
             },
         )
     }
-    // Attachment-only uploads are listed separately as one entry per file bundle (#9).
-    val visibleMessages = remember(messages, messageView) {
-        if (messageView == EchoMessageView.Attachments) {
-            messages.filter { it.attachments.isNotEmpty() }
-        } else {
-            messages
-        }
-    }
     if (versionsMessage != null) {
         MessageVersionsDialog(message = versionsMessage!!, onDismiss = { versionsMessage = null })
     }
@@ -1882,17 +2053,10 @@ fun EchoConversationScreen(
                         CircularProgressIndicator(modifier = Modifier.width(20.dp).height(20.dp))
                         Spacer(Modifier.width(8.dp))
                     }
-                    MessageViewToggle(view = messageView, onChange = onChangeMessageView)
-                    IconButton(onClick = onToggleSelection) {
-                        Icon(Icons.Default.Checklist, contentDescription = stringResource(R.string.select_messages))
-                    }
                     if (selectionMode && selectedMessages.isNotEmpty()) {
                         IconButton(onClick = onForwardSelected) {
                             Icon(Icons.Default.Forward, contentDescription = stringResource(R.string.forward))
                         }
-                    }
-                    IconButton(onClick = onRefill) {
-                        Icon(Icons.Default.History, contentDescription = stringResource(R.string.refill_title))
                     }
                     IconButton(onClick = onRefresh) {
                         Icon(Icons.Default.Refresh, contentDescription = stringResource(R.string.refresh))
@@ -1902,6 +2066,20 @@ fun EchoConversationScreen(
                             Icon(Icons.Default.MoreVert, contentDescription = stringResource(R.string.more))
                         }
                         DropdownMenu(expanded = menuExpanded, onDismissRequest = { menuExpanded = false }) {
+                            DropdownMenuItem(
+                                text = { Text(stringResource(R.string.select_messages)) },
+                                onClick = {
+                                    menuExpanded = false
+                                    onToggleSelection()
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text(stringResource(R.string.refill_title)) },
+                                onClick = {
+                                    menuExpanded = false
+                                    onRefill()
+                                },
+                            )
                             if (canWrite) {
                                 DropdownMenuItem(
                                     text = { Text(stringResource(R.string.vote_create_title)) },
@@ -1923,6 +2101,13 @@ fun EchoConversationScreen(
                                 onClick = {
                                     menuExpanded = false
                                     onOpenRules()
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("🔔 " + stringResource(R.string.notification_title_short)) },
+                                onClick = {
+                                    menuExpanded = false
+                                    onNotifications()
                                 },
                             )
                             // Protocol/service messages stay out of the feed
@@ -1966,7 +2151,7 @@ fun EchoConversationScreen(
             }
         },
     ) { padding ->
-        if (visibleMessages.isEmpty()) {
+        if (messages.isEmpty()) {
             Column(Modifier.fillMaxSize().padding(padding)) {
                 if (sendErrors.isNotEmpty()) {
                     NoticeBanner(
@@ -1986,13 +2171,7 @@ fun EchoConversationScreen(
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(
-                            text = stringResource(
-                                if (messageView == EchoMessageView.Attachments) {
-                                    R.string.attachments_empty
-                                } else {
-                                    R.string.no_messages
-                                },
-                            ),
+                            text = stringResource(R.string.no_messages),
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
@@ -2009,29 +2188,33 @@ fun EchoConversationScreen(
                     onDismiss = onDismissSendErrors,
                 )
             }
-            ConversationList(
-                messages = visibleMessages,
-                messageView = messageView,
-                padding = padding,
-                isRefreshing = syncing,
-                onRefresh = onRefresh,
-                canModerate = canModerate,
-                canReact = canWrite,
-                canAppeal = canAppeal,
-                onAppeal = onAppeal,
-                selectionMode = selectionMode,
-                selectedMessages = selectedMessages,
-                onToggleMessageSelection = onToggleMessageSelection,
-                onReact = onReact,
-                onModerate = onModerate,
-                onForward = onForward,
-                onReply = onReply,
-                onShare = onShare,
-                showTearline = showTearline,
-                onOpenMessage = onOpenMessage,
-                versionsMessage = { versionsMessage = it },
-                onVote = onVote,
-            )
+            key(echoName) {
+                ConversationList(
+                    echoName = echoName,
+                    messages = messages,
+                    padding = padding,
+                    isRefreshing = syncing,
+                    onRefresh = onRefresh,
+                    canModerate = canModerate,
+                    canReact = canWrite,
+                    canAppeal = canAppeal,
+                    onAppeal = onAppeal,
+                    selectionMode = selectionMode,
+                    selectedMessages = selectedMessages,
+                    onToggleMessageSelection = onToggleMessageSelection,
+                    onReact = onReact,
+                    onModerate = onModerate,
+                    onForward = onForward,
+                    onReply = onReply,
+                    onShare = onShare,
+                    showTearline = showTearline,
+                    onOpenMessage = onOpenMessage,
+                    versionsMessage = { versionsMessage = it },
+                    onVote = onVote,
+                    onMessagesRead = onMessagesRead,
+                    onReplyNetmail = onReplyNetmail,
+                )
+            }
         }
     }
 }
@@ -2039,8 +2222,8 @@ fun EchoConversationScreen(
 /** The message list of a conversation, below the optional notice banner. */
 @Composable
 private fun ConversationList(
+    echoName: String,
     messages: List<MessageUi>,
-    messageView: EchoMessageView,
     padding: androidx.compose.foundation.layout.PaddingValues,
     isRefreshing: Boolean,
     onRefresh: () -> Unit,
@@ -2060,7 +2243,33 @@ private fun ConversationList(
     onOpenMessage: (MessageUi) -> Unit,
     versionsMessage: (MessageUi) -> Unit,
     onVote: (VoteCardUi, String) -> Unit = { _, _ -> },
+    onMessagesRead: (List<String>) -> Unit = {},
+    onReplyNetmail: (MessageUi) -> Unit = {},
 ) {
+    val listState = rememberLazyListState()
+    var anchored by remember(echoName) { mutableStateOf(false) }
+    LaunchedEffect(echoName, messages.isNotEmpty()) {
+        if (!anchored && messages.isNotEmpty()) {
+            val lastRead = messages.indexOfLast { it.own || it.readAt != null }
+            listState.scrollToItem(if (lastRead >= 0) lastRead else 0)
+            anchored = true
+        }
+    }
+    LaunchedEffect(listState, messages, anchored) {
+        if (!anchored) return@LaunchedEffect
+        snapshotFlow {
+            val layout = listState.layoutInfo
+            val top = layout.viewportStartOffset
+            val bottom = layout.viewportEndOffset
+            layout.visibleItemsInfo
+                .filter { it.offset >= top && it.offset + it.size <= bottom }
+                .mapNotNull { item ->
+                    messages.getOrNull(item.index)?.takeIf { !it.own && it.readAt == null }?.messageId
+                }
+        }.distinctUntilChanged().collect { ids ->
+            if (ids.isNotEmpty()) onMessagesRead(ids)
+        }
+    }
     PullToRefreshBox(
         isRefreshing = isRefreshing,
         onRefresh = onRefresh,
@@ -2068,6 +2277,7 @@ private fun ConversationList(
     ) {
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
+        state = listState,
         contentPadding = PaddingValues(
             start = 12.dp,
             end = 12.dp,
@@ -2095,6 +2305,7 @@ private fun ConversationList(
                 onVersions = { versionsMessage(message) },
                 onOpen = { onOpenMessage(message) },
                 onVote = onVote,
+                onReplyNetmail = onReplyNetmail,
             )
         }
     }
@@ -2215,14 +2426,26 @@ private fun MessageCard(
     onForward: (MessageUi) -> Unit,
     onReply: (MessageUi) -> Unit = {},
     onShare: (MessageUi) -> Unit = {},
+    onReplyNetmail: (MessageUi) -> Unit = {},
     showTearline: Boolean = false,
     onVersions: (MessageUi) -> Unit,
     onOpen: (MessageUi) -> Unit = {},
     onVote: (VoteCardUi, String) -> Unit = { _, _ -> },
 ) {
     var viewer by remember { mutableStateOf<AttachmentUi?>(null) }
+    var menuExpanded by remember { mutableStateOf(false) }
+    var reactionPicker by remember { mutableStateOf(false) }
     viewer?.let { attachment ->
         AttachmentViewerDialog(attachment = attachment, onDismiss = { viewer = null })
+    }
+    if (reactionPicker) {
+        EmojiPickerDialog(
+            onPick = { emoji ->
+                reactionPicker = false
+                onReact(message, emoji)
+            },
+            onDismiss = { reactionPicker = false },
+        )
     }
     Card(modifier = Modifier.fillMaxWidth().clickable { onOpen(message) }) {
         Column(Modifier.fillMaxWidth().padding(12.dp)) {
@@ -2236,41 +2459,75 @@ private fun MessageCard(
                     fontWeight = FontWeight.SemiBold,
                     modifier = Modifier.weight(1f),
                 )
-                if (message.versions.isNotEmpty()) {
-                    TextButton(onClick = { onVersions(message) }) {
-                        Text("${message.versions.size}✎")
-                    }
-                }
                 IconButton(onClick = { onReply(message) }) {
                     Icon(
                         Icons.AutoMirrored.Filled.Reply,
                         contentDescription = stringResource(R.string.fm_messageactions_reply),
                     )
                 }
-                IconButton(onClick = { onShare(message) }) {
-                    Icon(
-                        Icons.Default.Share,
-                        contentDescription = stringResource(R.string.share_title),
-                    )
-                }
-                IconButton(onClick = { onForward(message) }) {
-                    Icon(Icons.Default.Forward, contentDescription = stringResource(R.string.forward))
-                }
-                if (canModerate && !message.own) {
-                    IconButton(onClick = { onModerate(message) }) {
-                        Icon(Icons.Default.Gavel, contentDescription = stringResource(R.string.moderate))
+                Box {
+                    IconButton(onClick = { menuExpanded = true }) {
+                        Icon(
+                            Icons.Default.MoreVert,
+                            contentDescription = stringResource(R.string.more),
+                        )
+                    }
+                    DropdownMenu(
+                        expanded = menuExpanded,
+                        onDismissRequest = { menuExpanded = false },
+                    ) {
+                        if (message.versions.isNotEmpty()) {
+                            DropdownMenuItem(
+                                text = { Text(stringResource(R.string.versions_title)) },
+                                onClick = {
+                                    menuExpanded = false
+                                    onVersions(message)
+                                },
+                            )
+                        }
+                        if (!message.own) {
+                            DropdownMenuItem(
+                                text = { Text(stringResource(R.string.reply_author_netmail)) },
+                                onClick = {
+                                    menuExpanded = false
+                                    onReplyNetmail(message)
+                                },
+                            )
+                        }
+                        DropdownMenuItem(
+                            text = { Text(stringResource(R.string.share_title)) },
+                            onClick = {
+                                menuExpanded = false
+                                onShare(message)
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = { Text(stringResource(R.string.forward)) },
+                            onClick = {
+                                menuExpanded = false
+                                onForward(message)
+                            },
+                        )
+                        if (canModerate && !message.own) {
+                            DropdownMenuItem(
+                                text = { Text(stringResource(R.string.moderate)) },
+                                onClick = {
+                                    menuExpanded = false
+                                    onModerate(message)
+                                },
+                            )
+                        }
+                        if (canAppeal && message.moderation != null && !message.own) {
+                            DropdownMenuItem(
+                                text = { Text(stringResource(R.string.appeal_title)) },
+                                onClick = {
+                                    menuExpanded = false
+                                    onAppeal(message)
+                                },
+                            )
+                        }
                     }
                 }
-                if (canAppeal && message.moderation != null && !message.own) {
-                    IconButton(onClick = { onAppeal(message) }) {
-                        Icon(Icons.Default.Gavel, contentDescription = stringResource(R.string.appeal_title))
-                    }
-                }
-                Text(
-                    text = formatTimestamp(message.timestamp),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
             }
             Text(
                 text = message.senderAddress,
@@ -2313,21 +2570,6 @@ private fun MessageCard(
                         onOpenAttachment = { viewer = it },
                     )
                 }
-                if (message.tagline.isNotBlank()) {
-                    Spacer(Modifier.height(4.dp))
-                    Text(
-                        text = message.tagline,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                if (showTearline && message.tearline.isNotBlank()) {
-                    Text(
-                        text = "--- ${message.tearline}",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
                 val inline = referencedAttachmentIndices(message.body, message.messageId)
                 val gallery = message.attachments.filterIndexed { index, _ -> index !in inline }
                 if (gallery.isNotEmpty()) {
@@ -2335,15 +2577,26 @@ private fun MessageCard(
                     AttachmentsRow(gallery)
                 }
             }
-            if (canReact) {
-                val quick = listOf("👍", "❤️", "😂")
+            Spacer(Modifier.height(4.dp))
+            MessageFooter(tagline = message.tagline, timestamp = message.timestamp)
+            if (showTearline && message.tearline.isNotBlank()) {
+                Text(
+                    text = "--- ${message.tearline}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            val existingReactions = message.reactions.filterValues { it > 0 }
+            if (existingReactions.isNotEmpty() || canReact) {
                 Spacer(Modifier.height(2.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    quick.forEach { emoji ->
-                        val count = message.reactions[emoji] ?: 0
-                        TextButton(onClick = { onReact(message, emoji) }) {
+                    existingReactions.forEach { (emoji, count) ->
+                        TextButton(
+                            onClick = { if (canReact) onReact(message, emoji) },
+                            enabled = canReact,
+                        ) {
                             Text(
-                                text = if (count > 0) "$emoji $count" else emoji,
+                                text = "$emoji $count",
                                 color = if (message.myReaction == emoji) {
                                     MaterialTheme.colorScheme.primary
                                 } else {
@@ -2352,10 +2605,80 @@ private fun MessageCard(
                             )
                         }
                     }
-                    message.reactions.filterKeys { it !in quick }.forEach { (emoji, count) ->
-                        AssistChip(onClick = { onReact(message, emoji) }, label = { Text("$emoji $count") })
+                    if (canReact) {
+                        IconButton(onClick = { reactionPicker = true }) {
+                            Icon(
+                                Icons.Default.AddReaction,
+                                contentDescription = stringResource(R.string.add_reaction),
+                            )
+                        }
                     }
                 }
+            }
+        }
+    }
+}
+
+/** Footer line: tagline and date share a row when they fit, otherwise date wraps. */
+@Composable
+private fun MessageFooter(tagline: String, timestamp: Long) {
+    val date = formatTimestamp(timestamp)
+    if (tagline.isBlank()) {
+        Text(
+            text = date,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        return
+    }
+    val tagStyle = MaterialTheme.typography.bodySmall
+    val dateStyle = MaterialTheme.typography.labelSmall
+    val dateColor = MaterialTheme.colorScheme.onSurfaceVariant
+    SubcomposeLayout(Modifier.fillMaxWidth()) { constraints ->
+        val maxWidth = constraints.maxWidth
+        val gap = 8.dp.roundToPx()
+        val datePlaceable = subcompose("date") {
+            Text(
+                text = date,
+                style = dateStyle,
+                color = dateColor,
+                maxLines = 1,
+                softWrap = false,
+            )
+        }.first().measure(androidx.compose.ui.unit.Constraints())
+        val singleTag = subcompose("tagline-single") {
+            Text(
+                text = tagline,
+                style = tagStyle,
+                color = dateColor,
+                maxLines = 1,
+                softWrap = false,
+            )
+        }.first().measure(androidx.compose.ui.unit.Constraints(maxWidth = maxWidth))
+        val sameRow = singleTag.width + gap + datePlaceable.width <= maxWidth
+        val tagPlaceable = if (sameRow) {
+            singleTag
+        } else {
+            subcompose("tagline-multi") {
+                Text(
+                    text = tagline,
+                    style = tagStyle,
+                    color = dateColor,
+                )
+            }.first().measure(androidx.compose.ui.unit.Constraints(maxWidth = maxWidth))
+        }
+        val height = if (sameRow) {
+            maxOf(tagPlaceable.height, datePlaceable.height)
+        } else {
+            tagPlaceable.height + gap / 2 + datePlaceable.height
+        }
+        layout(maxWidth, height) {
+            if (sameRow) {
+                tagPlaceable.placeRelative(0, (height - tagPlaceable.height) / 2)
+                datePlaceable.placeRelative(maxWidth - datePlaceable.width, (height - datePlaceable.height) / 2)
+            } else {
+                tagPlaceable.placeRelative(0, 0)
+                datePlaceable.placeRelative(maxWidth - datePlaceable.width, tagPlaceable.height + gap / 2)
             }
         }
     }
@@ -2366,9 +2689,11 @@ private fun MessageCard(
 fun EchoComposeScreen(
     echoName: String,
     state: ComposeState,
+    mentionContacts: List<ContactUi> = emptyList(),
     announcementAllowed: Boolean = false,
     onBack: () -> Unit,
     onSubject: (String) -> Unit,
+    onTo: (String) -> Unit,
     onBody: (String) -> Unit,
     onAnnouncement: (Boolean) -> Unit = {},
     onSend: () -> Unit,
@@ -2426,6 +2751,14 @@ fun EchoComposeScreen(
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
             )
+            OutlinedTextField(
+                value = state.to,
+                onValueChange = onTo,
+                label = { Text(stringResource(R.string.fm_editor_to)) },
+                placeholder = { Text(stringResource(R.string.fm_editor_to_placeholder)) },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
             if (announcementAllowed) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Checkbox(
@@ -2444,6 +2777,7 @@ fun EchoComposeScreen(
                 body = state.body,
                 onBody = onBody,
                 attachments = state.attachments,
+                mentionContacts = mentionContacts,
                 modifier = Modifier.fillMaxWidth().weight(1f),
             )
             Spacer(Modifier.height(8.dp))
@@ -2521,25 +2855,6 @@ private fun ImportPasswordDialog(
 }
 
 // -------------------------------------------------------------------- helpers
-
-/** All / attachments-only switch of the conversation toolbar (#9). */
-@Composable
-private fun MessageViewToggle(view: EchoMessageView, onChange: (EchoMessageView) -> Unit) {
-    IconButton(
-        onClick = {
-            onChange(
-                if (view == EchoMessageView.All) EchoMessageView.Attachments else EchoMessageView.All,
-            )
-        },
-    ) {
-        Icon(
-            imageVector = if (view == EchoMessageView.All) Icons.Default.AttachFile else Icons.Default.Checklist,
-            contentDescription = stringResource(
-                if (view == EchoMessageView.All) R.string.attachments_only else R.string.show_all_messages,
-            ),
-        )
-    }
-}
 
 /** Full-screen view of one message with attachments at full size (#9). */
 @OptIn(ExperimentalMaterial3Api::class)
@@ -2694,6 +3009,9 @@ internal fun errorText(error: UiError): String = when (error) {
     UiError.WrongPassword -> stringResource(R.string.error_password)
     UiError.PasswordsDiffer -> stringResource(R.string.error_passwords_differ)
     UiError.PasswordShort -> stringResource(R.string.error_password_short)
+    UiError.PolicyRefused -> stringResource(R.string.error_policy_refused)
+    UiError.PolicyHidden -> stringResource(R.string.error_policy_hidden)
+    UiError.SavedPasswordUnavailable -> stringResource(R.string.error_saved_password_unavailable)
     is UiError.Failed -> error.text
 }
 

@@ -1013,4 +1013,42 @@
     <string name="fm_merge_initiator">node that started the merge (initiator)</string>
     <string name="fm_merge_acceptor">other node (acceptor)</string>
     <string name="fm_policyedit_params_merge_vote_days">Длительность голосования по блокам слияния (дней, 0=сразу)</string>
+    <string name="fm_editor_to">To</string>
+    <string name="fm_editor_to_placeholder">To: address (empty = all)</string>
+    <string name="notification_netmail">Netmail</string>
+    <string name="notification_title">Notifications: %1$s</string>
+    <string name="notification_enabled">Notify about this echo</string>
+    <string name="notification_any">Any new message</string>
+    <string name="notification_to_me">Messages addressed to me (@tag or To)</string>
+    <string name="notification_my_threads">Replies in threads I wrote in</string>
+    <string name="notification_from_users">From these users</string>
+    <string name="notification_address_search">Name or address</string>
+    <string name="notification_add_address">Add %1$s</string>
+    <string name="notification_no_users">No users selected</string>
+    <string name="notification_title_short">Notifications</string>
+    <string name="notification_settings_title">Notifications</string>
+    <string name="notification_settings_hint">Local rules are configured per echo. Background checks need the saved password.</string>
+    <string name="notification_mode_active">Only while app is alive</string>
+    <string name="notification_mode_periodic">Periodic background</string>
+    <string name="notification_mode_online">Online service</string>
+    <string name="notification_mode_off">Off</string>
+    <string name="notification_interval_minutes">Interval, minutes (min 15)</string>
+    <string name="notification_interval_hint">Android may delay background work; 15 minutes is the minimum.</string>
+    <string name="notification_poll_seconds">Poll interval, seconds</string>
+    <string name="notification_permission_button">Allow notifications</string>
+    <string name="notification_online_channel">Online notifications</string>
+    <string name="notification_online_title">FM is online</string>
+    <string name="notification_online_text">Checking for new messages</string>
+    <string name="notification_password_warning">Background notifications (periodic or online) need the saved password. Without it they work only while the app process is alive.</string>
+    <string name="notification_unifiedpush_button">Enable UnifiedPush</string>
+    <string name="notification_unifiedpush_hint">No Google services: the node sends a content-free wake-up through your push distributor.</string>
+    <string name="notification_unifiedpush_no_distributor">No UnifiedPush distributor installed. Install ntfy or another distributor.</string>
+    <string name="notification_unifiedpush_distributor">Distributor: %1$s</string>
+    <string name="notification_unifiedpush_endpoint">Endpoint: %1$s</string>
+    <string name="notification_unifiedpush_registered">Registered on node</string>
+    <string name="notification_unifiedpush_pending">Endpoint received; waiting for sync with the node</string>
+    <string name="notification_unifiedpush_error">Registration error: %1$s</string>
+    <string name="notification_unifiedpush_not_connected">UnifiedPush is not connected</string>
+    <string name="notification_unifiedpush_disable">Disable UnifiedPush</string>
+    <string name="notification_unifiedpush_retry">Send endpoint again</string>
 </resources>

@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -54,10 +55,13 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
@@ -122,6 +126,7 @@ fun NetmailScreen(
     onSettings: () -> Unit,
     onLock: () -> Unit,
     onLogout: () -> Unit,
+    onMessagesRead: (List<String>) -> Unit = {},
 ) {
     val folders = listOf(
         NetmailFolderUi(NETMAIL_INBOX, stringResource(R.string.inbox), count = messages.count { it.folderSlug == null && !it.own }),
@@ -138,6 +143,32 @@ fun NetmailScreen(
     }.sortedByDescending { it.timestamp }
     var folderMenuSlug by remember { mutableStateOf<String?>(null) }
     var folderToDelete by remember { mutableStateOf<String?>(null) }
+    val netmailListState = remember(folder) { LazyListState() }
+    var netmailAnchored by remember(folder) { mutableStateOf(false) }
+    LaunchedEffect(folder, visible.isNotEmpty()) {
+        if (!netmailAnchored && visible.isNotEmpty()) {
+            // Newest-first list: the last read message (latest timestamp) is
+            // the first read item in the list.
+            val lastRead = visible.indexOfFirst { it.own || it.readAt != null }
+            netmailListState.scrollToItem(if (lastRead >= 0) lastRead else 0)
+            netmailAnchored = true
+        }
+    }
+    LaunchedEffect(netmailListState, visible, netmailAnchored) {
+        if (!netmailAnchored) return@LaunchedEffect
+        snapshotFlow {
+            val layout = netmailListState.layoutInfo
+            val top = layout.viewportStartOffset
+            val bottom = layout.viewportEndOffset
+            layout.visibleItemsInfo
+                .filter { it.offset >= top && it.offset + it.size <= bottom }
+                .mapNotNull { item ->
+                    visible.getOrNull(item.index)?.takeIf { !it.own && it.readAt == null }?.messageId
+                }
+        }.distinctUntilChanged().collect { ids ->
+            if (ids.isNotEmpty()) onMessagesRead(ids)
+        }
+    }
     folderToDelete?.let { slug ->
         AlertDialog(
             onDismissRequest = { folderToDelete = null },
@@ -250,6 +281,7 @@ fun NetmailScreen(
             ) {
                 LazyColumn(
                     modifier = Modifier.fillMaxSize(),
+                    state = netmailListState,
                     contentPadding = PaddingValues(12.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
@@ -449,6 +481,7 @@ fun NetmailDetailScreen(
 @Composable
 fun NetmailComposeScreen(
     state: NetmailComposeState,
+    mentionContacts: List<ContactUi> = emptyList(),
     onBack: () -> Unit,
     onRecipient: (String) -> Unit,
     onSubject: (String) -> Unit,
@@ -542,6 +575,7 @@ fun NetmailComposeScreen(
                 body = state.body,
                 onBody = onBody,
                 attachments = state.attachments,
+                mentionContacts = mentionContacts,
                 modifier = Modifier.fillMaxWidth().weight(1f),
             )
             Spacer(Modifier.height(8.dp))

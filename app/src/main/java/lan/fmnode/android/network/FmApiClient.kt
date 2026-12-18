@@ -232,10 +232,15 @@ class FmApiClient(
                         val parsed = runCatching { json.parseToJsonElement(text).jsonObject }.getOrNull()
                         val error = parsed?.get("error")?.asText() ?: response.message
                         val next = parsed?.get("next")?.asText()
+                        val snippet = if (parsed == null) {
+                            text.trim().replace(Regex("\\s+"), " ").take(160)
+                        } else {
+                            ""
+                        }
                         AppLog.warn(
                             LogCategory.NETWORK,
                             "✕ $request HTTP ${response.code}",
-                            error,
+                            if (snippet.isNotEmpty()) "$error · $snippet" else error,
                         )
                         throw FmApiException(response.code, error, next)
                     }
@@ -309,7 +314,8 @@ class FmApiClient(
                 AppLog.error(
                     LogCategory.NETWORK,
                     "response decrypt failed",
-                    "${e.javaClass.simpleName}: ${e.message}",
+                    "jwe_v=${CryptoService.jweVersion(jwe)} has_seed=${responseDecryptionSeed != null} " +
+                        "${e.javaClass.simpleName}: ${e.message}",
                 )
                 throw e
             }

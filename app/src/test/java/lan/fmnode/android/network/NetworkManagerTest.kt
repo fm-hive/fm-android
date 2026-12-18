@@ -237,6 +237,16 @@ class NetworkManagerTest {
     }
 
     @Test
+    fun `show-in-common-list defaults to true and persists per network`() = runBlocking {
+        val profile = addNetwork("secret-pass")
+
+        assertTrue(manager.showInCommonList(profile.id))
+        manager.setShowInCommonList(profile.id, false)
+        assertFalse(manager.showInCommonList(profile.id))
+        assertEquals(mapOf(profile.id to false), manager.showInCommonMap(listOf(profile.id)))
+    }
+
+    @Test
     fun `importing the same identity twice updates one profile`() = runBlocking {
         val seed = ByteArray(32) { (it + 51).toByte() }
         val adopt = suspend {

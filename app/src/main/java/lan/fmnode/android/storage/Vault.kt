@@ -190,6 +190,8 @@ class Vault(
                     ProfileDatabase.MIGRATION_2_3,
                     ProfileDatabase.MIGRATION_3_4,
                     ProfileDatabase.MIGRATION_4_5,
+                    ProfileDatabase.MIGRATION_5_6,
+                    ProfileDatabase.MIGRATION_6_7,
                 )
                 .openHelperFactory(SupportOpenHelperFactory(password))
                 .build()

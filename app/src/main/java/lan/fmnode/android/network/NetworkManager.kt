@@ -46,6 +46,9 @@ class NetworkManager(
 
     fun vaultExists(): Boolean = vault.exists()
 
+    /** Whether the encrypted databases are already open in this process. */
+    fun isVaultOpen(): Boolean = vault.appDatabaseOrNull() != null
+
     /** Opens the encrypted profile database; false on a wrong password. */
     suspend fun openVault(password: String): Boolean {
         val opened = withContext(Dispatchers.IO) { vault.open(password) }
@@ -246,6 +249,19 @@ class NetworkManager(
         db().appStateDao().put(AppStateEntity(KEY_ACTIVE_PROFILE, id))
     }
 
+    /** Whether the network's conferences are shown in the combined echo list (#75). */
+    suspend fun showInCommonList(profileId: String): Boolean =
+        db().appStateDao().get(KEY_SHOW_IN_COMMON + profileId)?.toBooleanStrictOrNull() ?: true
+
+    suspend fun setShowInCommonList(profileId: String, show: Boolean) {
+        db().appStateDao().put(
+            AppStateEntity(KEY_SHOW_IN_COMMON + profileId, show.toString()),
+        )
+    }
+
+    suspend fun showInCommonMap(profileIds: List<String>): Map<String, Boolean> =
+        profileIds.associateWith { showInCommonList(it) }
+
     /** Removes a profile row and its encrypted message database. */
     suspend fun deleteProfile(id: String) {
         db().profileDao().delete(id)
@@ -362,5 +378,6 @@ class NetworkManager(
 
     companion object {
         const val KEY_ACTIVE_PROFILE = "active_profile_id"
+        private const val KEY_SHOW_IN_COMMON = "show_conferences_"
     }
 }

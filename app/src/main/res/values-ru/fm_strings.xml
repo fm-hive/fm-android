@@ -1013,4 +1013,42 @@
     <string name="fm_merge_initiator">нода, начавшая слияние (инициатор)</string>
     <string name="fm_merge_acceptor">другая нода (акцептор)</string>
     <string name="fm_policyedit_params_merge_vote_days">Длительность голосования по блокам слияния (дней, 0=сразу)</string>
+    <string name="fm_editor_to">Кому</string>
+    <string name="fm_editor_to_placeholder">Кому: адрес (пусто = всем)</string>
+    <string name="notification_netmail">Личное сообщение</string>
+    <string name="notification_title">Уведомления: %1$s</string>
+    <string name="notification_enabled">Уведомлять об этой эхе</string>
+    <string name="notification_any">Любое новое сообщение</string>
+    <string name="notification_to_me">Сообщения мне (@тег или To)</string>
+    <string name="notification_my_threads">Ответы в темах, где я писал</string>
+    <string name="notification_from_users">От этих пользователей</string>
+    <string name="notification_address_search">Имя или адрес</string>
+    <string name="notification_add_address">Добавить %1$s</string>
+    <string name="notification_no_users">Пользователи не выбраны</string>
+    <string name="notification_title_short">Уведомления</string>
+    <string name="notification_settings_title">Уведомления</string>
+    <string name="notification_settings_hint">Правила задаются для каждой эхи. Для фоновых проверок нужен сохранённый пароль.</string>
+    <string name="notification_mode_active">Только при живом приложении</string>
+    <string name="notification_mode_periodic">Периодический фон</string>
+    <string name="notification_mode_online">Онлайн-сервис</string>
+    <string name="notification_mode_off">Выключено</string>
+    <string name="notification_interval_minutes">Интервал, минут (мин. 15)</string>
+    <string name="notification_interval_hint">Android может задерживать фоновую работу; минимум 15 минут.</string>
+    <string name="notification_poll_seconds">Интервал опроса, секунд</string>
+    <string name="notification_permission_button">Разрешить уведомления</string>
+    <string name="notification_online_channel">Онлайн-уведомления</string>
+    <string name="notification_online_title">FM онлайн</string>
+    <string name="notification_online_text">Проверка новых сообщений</string>
+    <string name="notification_password_warning">Для фоновых уведомлений (периодических или онлайн) нужен сохранённый пароль. Без него они работают только пока жив процесс приложения.</string>
+    <string name="notification_unifiedpush_button">Включить UnifiedPush</string>
+    <string name="notification_unifiedpush_hint">Без сервисов Google: нода отправляет беззвучный сигнал через ваш push-дистрибьютор.</string>
+    <string name="notification_unifiedpush_no_distributor">UnifiedPush-дистрибьютор не установлен. Установите ntfy или другой дистрибьютор.</string>
+    <string name="notification_unifiedpush_distributor">Дистрибьютор: %1$s</string>
+    <string name="notification_unifiedpush_endpoint">Endpoint: %1$s</string>
+    <string name="notification_unifiedpush_registered">Зарегистрирован на ноде</string>
+    <string name="notification_unifiedpush_pending">Endpoint получен; ждёт синхронизации с нодой</string>
+    <string name="notification_unifiedpush_error">Ошибка регистрации: %1$s</string>
+    <string name="notification_unifiedpush_not_connected">UnifiedPush не подключён</string>
+    <string name="notification_unifiedpush_disable">Отключить UnifiedPush</string>
+    <string name="notification_unifiedpush_retry">Отправить endpoint ещё раз</string>
 </resources>

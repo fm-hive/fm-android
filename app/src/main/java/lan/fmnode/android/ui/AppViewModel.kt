@@ -1,5 +1,6 @@
 package lan.fmnode.android.ui
 
+import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
@@ -41,6 +42,10 @@ import lan.fmnode.android.network.Invite
 import lan.fmnode.android.network.InviteParser
 import lan.fmnode.android.network.NetworkManager
 import lan.fmnode.android.network.NetworkMonitor
+import lan.fmnode.android.notifications.MessageNotifications
+import lan.fmnode.android.notifications.NotificationScheduler
+import lan.fmnode.android.notifications.UnifiedPushRegistration
+import lan.fmnode.android.notifications.UnifiedPushStatus
 import lan.fmnode.android.network.NetworkPreferences
 import lan.fmnode.android.network.NetworkSnapshot
 import lan.fmnode.android.network.NetworkState
@@ -59,7 +64,9 @@ import lan.fmnode.android.storage.KeyVault
 import lan.fmnode.android.storage.KeystoreExportCodec
 import lan.fmnode.android.storage.MessageRow
 import lan.fmnode.android.storage.NetmailFolderEntity
+import lan.fmnode.android.storage.NotificationRuleEntity
 import lan.fmnode.android.storage.NoopPasswordStore
+import lan.fmnode.android.storage.PasswordLoadResult
 import lan.fmnode.android.storage.PasswordStore
 import lan.fmnode.android.storage.ProfileEntity
 import lan.fmnode.android.crypto.CryptoService
@@ -81,12 +88,6 @@ enum class AppScreen {
     Logs,
     DataTransfer,
     Settings,
-}
-
-/** How the conversation list is drawn: every message or one card per file bundle (#9). */
-enum class EchoMessageView {
-    All,
-    Attachments,
 }
 
 /** Where picked files should be added. */
@@ -114,6 +115,12 @@ sealed interface UiError {
     data object WrongPassword : UiError
     data object PasswordsDiffer : UiError
     data object PasswordShort : UiError
+    /** 502 during policy phase 2: usually a missing/expired invite voucher. */
+    data object PolicyRefused : UiError
+    /** 502 during policy phase 1: closed API flow or missing node key. */
+    data object PolicyHidden : UiError
+    /** The saved-password entry exists but could not be read right now (#70). */
+    data object SavedPasswordUnavailable : UiError
     data class Failed(val text: String) : UiError
 }
 
@@ -259,11 +266,23 @@ data class MessageUi(
     val protocolType: String? = null,
     /** Refill cutoff date for a refill request card. */
     val refillBefore: String? = null,
+    /** When this message became read; null means unread (own messages are read). */
+    val readAt: Long? = null,
 )
 
 data class ContactUi(
     val address: String,
     val name: String,
+)
+
+/** Editable per-echo notification rule. */
+data class EchoNotificationUi(
+    val echoName: String,
+    val enabled: Boolean = true,
+    val anyMessage: Boolean = false,
+    val toMe: Boolean = true,
+    val myThreads: Boolean = true,
+    val fromUsers: List<ContactUi> = emptyList(),
 )
 
 /** One network of the vault with its echoes, shown as a group (#15). */
@@ -278,6 +297,8 @@ data class NetworkGroupUi(
     val endpoint: String,
     val isActive: Boolean,
     val echoes: List<EchoUi>,
+    /** Per-network switch on the Networks screen (#75). */
+    val showInCommonList: Boolean = true,
 ) {
     val unread: Int get() = echoes.sumOf { it.unread }
 
@@ -288,6 +309,14 @@ data class NetworkGroupUi(
      */
     val displayName: String get() = networkName.ifBlank { title }
 }
+
+/** All conferences of one connected network for the subscription screen (#75). */
+data class EchoBrowserGroupUi(
+    val profileId: String,
+    val networkName: String,
+    val address: String,
+    val echoes: List<EchoUi>,
+)
 
 /** A voucher row shown in the settings list. */
 data class VoucherUi(
@@ -302,6 +331,7 @@ data class VoucherUi(
 data class RulesPromptUi(
     val echoName: String,
     val rulesText: String,
+    val profileId: String = "",
 )
 
 /** Proposal editor for conference rules and its rename (§ change_rules). */
@@ -439,6 +469,8 @@ data class ProtocolUi(
 
 data class ComposeState(
     val subject: String = "",
+    /** Optional addressee of a direct reply (echomail metadata, empty = all). */
+    val to: String = "",
     val body: String = "",
     val attachments: List<AttachmentUi> = emptyList(),
     /** Send as `announcement` instead of `echomail` (announcements-enabled echoes). */
@@ -618,6 +650,8 @@ data class UiState(
     val echoes: List<EchoUi> = emptyList(),
     /** Echoes of every unlocked network, grouped by network (#15). */
     val networks: List<NetworkGroupUi> = emptyList(),
+    /** All conferences of each network for the multi-network subscription screen (#75). */
+    val echoBrowserGroups: List<EchoBrowserGroupUi> = emptyList(),
     val blogs: List<BlogUi> = emptyList(),
     val selectedEcho: EchoUi? = null,
     val selectedBlog: BlogUi? = null,
@@ -635,14 +669,22 @@ data class UiState(
     val selectedNetmail: MessageUi? = null,
     val netmailCompose: NetmailComposeState = NetmailComposeState(),
     val protocols: List<ProtocolUi> = emptyList(),
-    val messageView: EchoMessageView = EchoMessageView.All,
     val selectedMessage: MessageUi? = null,
     val searchQuery: String = "",
     val searchResults: List<SearchResultUi> = emptyList(),
     val searchLoading: Boolean = false,
     val allEchoes: List<EchoUi> = emptyList(),
     val contacts: List<ContactUi> = emptyList(),
+    /** Addresses available to the @-mention picker (names + address book). */
+    val mentionContacts: List<ContactUi> = emptyList(),
     val contactsDialog: Boolean = false,
+    /** Per-echo notification dialog, null when closed. */
+    val echoNotifications: EchoNotificationUi? = null,
+    /** active | periodic | online | off */
+    val notificationMode: String = "active",
+    val notificationIntervalMinutes: Int = 15,
+    val notificationPollSeconds: Int = 60,
+    val unifiedPushStatus: UnifiedPushStatus = UnifiedPushStatus(),
     val selectionMode: Boolean = false,
     val selectedMessages: Set<String> = emptySet(),
     val newContactAddress: String = "",
@@ -784,6 +826,10 @@ class AppViewModel(
     private val networkPreferences: NetworkPreferences? = null,
     /** Watches VPN/proxy switches; null in unit tests. */
     private val networkMonitor: NetworkMonitor? = null,
+    /** Application context for local system notifications; null in unit tests. */
+    private val appContext: Context? = null,
+    /** Delay between saved-password read retries; overridable in tests. */
+    private val savedPasswordRetryDelayMs: Long = 200L,
 ) : ViewModel() {
     private val prettyJson = Json { prettyPrint = true }
     private val messageJson = Json { ignoreUnknownKeys = true }
@@ -797,6 +843,9 @@ class AppViewModel(
 
     /** Parsed full export waiting for the password, if the selected file was one. */
     private var importFull: lan.fmnode.android.storage.ImportedFullBackup? = null
+    /** Screen from which Settings was opened, so Back returns there without keys. */
+    private var settingsReturnScreen: AppScreen? = null
+    private var networksReturnScreen: AppScreen? = null
     private var networkSession: NetworkSession? = null
     private var flowsJob: Job? = null
     private var syncJob: Job? = null
@@ -807,15 +856,26 @@ class AppViewModel(
     private val sessions = linkedMapOf<String, NetworkSession>()
     private val groupJobs = linkedMapOf<String, Job>()
     private val groupEchoes = mutableMapOf<String, List<EchoUi>>()
+    private val groupAllEchoes = mutableMapOf<String, List<EchoUi>>()
+    private val showInCommon = mutableMapOf<String, Boolean>()
 
     init {
         // A vault exists but is locked: the password is required before any
-        // profile or message data can be read (#3).
+        // profile or message data can be read (#3). When the process is still
+        // alive (new Activity after Back/relaunch via launcher), the in-memory
+        // Session is already unlocked and the UI must restore that state
+        // instead of showing an empty password screen (#70).
         val hasVault = manager.vaultExists()
+        val sessionUnlocked = hasVault && session.isUnlocked
         _state.update {
             it.copy(
-                screen = if (hasVault) AppScreen.Unlock else AppScreen.Networks,
-                autoUnlocking = hasVault,
+                screen = when {
+                    sessionUnlocked -> AppScreen.Echoes
+                    hasVault -> AppScreen.Unlock
+                    else -> AppScreen.Networks
+                },
+                unlocked = sessionUnlocked,
+                autoUnlocking = hasVault && !sessionUnlocked,
             )
         }
         networkPreferences?.let { preferences ->
@@ -850,39 +910,67 @@ class AppViewModel(
                 }
             }
         }
+        // A ViewModel created while the process still holds an unlocked
+        // Session (activity recreated after Back, or launched again from the
+        // launcher icon) restores the active network instead of showing Unlock.
         viewModelScope.launch {
-            if (!session.isUnlocked) return@launch
-            val id = manager.activeProfileId()
-            val profile = id?.let { manager.activeProfile() }
-            _state.update {
-                it.copy(
-                    activeId = id,
-                    activeProfile = profile,
-                    networkName = profile?.let { p -> networkNameFromPolicyJson(p.policyJson) }.orEmpty(),
-                )
+            if (session.isUnlocked && manager.vaultExists()) {
+                val password = session.passwordOrNull()
+                if (password != null && (manager.isVaultOpen() || manager.openVault(password))) {
+                    completeUnlock(password)
+                    return@launch
+                }
+                session.lock()
+                _state.update {
+                    it.copy(
+                        unlocked = false,
+                        screen = AppScreen.Unlock,
+                        autoUnlocking = false,
+                        rememberPassword = false,
+                    )
+                }
+                return@launch
             }
-        }
-        // "Save password" support: try the Keystore-protected password before
-        // showing the unlock form (#22).
-        viewModelScope.launch {
-            if (session.isUnlocked || !manager.vaultExists()) {
+            if (!manager.vaultExists()) {
                 _state.update { it.copy(autoUnlocking = false, rememberPassword = false) }
                 return@launch
             }
+            // "Save password" support: try the Keystore-protected password before
+            // showing the unlock form (#22).
+            _state.update { it.copy(autoUnlocking = true) }
             // Decrypting the saved password with the Android Keystore can take
             // a moment; the unlock screen shows a disabled field with dots and
             // a spinner while this runs (#45).
-            val saved = withContext(Dispatchers.IO) { passwordStore.load() }
-            if (saved == null) {
+            val loaded = loadSavedPasswordWithRetries()
+            if (loaded is PasswordLoadResult.None) {
                 _state.update { it.copy(autoUnlocking = false) }
                 return@launch
             }
+            if (loaded is PasswordLoadResult.Error) {
+                // A Keystore read error is not "no saved password": keep the
+                // entry, show the checkbox as checked and ask for the password
+                // manually (it will be saved again on unlock) (#70).
+                AppLog.warn(
+                    LogCategory.APP,
+                    "saved password unavailable",
+                    loaded.cause?.let { "${it.javaClass.simpleName}: ${it.message}" }.orEmpty(),
+                )
+                _state.update {
+                    it.copy(
+                        autoUnlocking = false,
+                        rememberPassword = true,
+                        unlockError = UiError.SavedPasswordUnavailable,
+                    )
+                }
+                return@launch
+            }
+            val saved = (loaded as PasswordLoadResult.Saved).password
             // Show the checkbox as checked while the saved password is tried.
             _state.update { it.copy(rememberPassword = true) }
             if (!manager.openVault(saved)) {
                 // The stored password no longer opens the vault: forget it and
                 // give the form back in a clean state (#45).
-                passwordStore.clear()
+                withContext(Dispatchers.IO) { passwordStore.clear() }
                 _state.update {
                     it.copy(
                         autoUnlocking = false,
@@ -897,6 +985,35 @@ class AppViewModel(
             _state.update { it.copy(rememberPassword = true) }
             completeUnlock(saved)
         }
+    }
+
+    override fun onCleared() {
+        // Stop sync jobs of this Activity's ViewModel; the vault/session stay
+        // in the Application container for the next Activity instance.
+        closeSession()
+        super.onCleared()
+    }
+
+    /**
+     * Reads the saved password, retrying transient Keystore failures (#70).
+     * "None" is returned only when no password was ever saved; any persistent
+     * read failure stays [PasswordLoadResult.Error] so the caller does not
+     * drop the stored entry or show an empty form as if nothing was saved.
+     */
+    private suspend fun loadSavedPasswordWithRetries(): PasswordLoadResult {
+        var last: PasswordLoadResult = PasswordLoadResult.Error()
+        repeat(3) { attempt ->
+            val result = withContext(Dispatchers.IO) {
+                runCatching { passwordStore.loadResult() }
+                    .getOrElse { PasswordLoadResult.Error(it) }
+            }
+            if (result !is PasswordLoadResult.Error) return result
+            last = result
+            if (attempt < 2 && savedPasswordRetryDelayMs > 0) {
+                delay(savedPasswordRetryDelayMs * (attempt + 1))
+            }
+        }
+        return last
     }
 
     // ------------------------------------------------------------ vault/session
@@ -938,7 +1055,9 @@ class AppViewModel(
                 _state.update { it.copy(unlockError = UiError.WrongPassword) }
                 return@launch
             }
-            if (_state.value.rememberPassword) passwordStore.save(password) else passwordStore.clear()
+            withContext(Dispatchers.IO) {
+                if (_state.value.rememberPassword) passwordStore.save(password) else passwordStore.clear()
+            }
             completeUnlock(password)
         }
     }
@@ -946,6 +1065,7 @@ class AppViewModel(
     /** Opens the active profile after the vault accepted [password]. */
     private suspend fun completeUnlock(password: String) {
         session.setPassword(password)
+        loadShowInCommonPreferences()
         val profile = manager.activeProfile() ?: manager.firstProfile()
         if (profile == null) {
             _state.update {
@@ -996,6 +1116,7 @@ class AppViewModel(
     }
 
     private fun lockVault() {
+        settingsReturnScreen = null
         closeSession()
         manager.closeVault()
         session.lock()
@@ -1040,7 +1161,13 @@ class AppViewModel(
         searchLoading = false,
         allEchoes = emptyList(),
         contacts = emptyList(),
+        mentionContacts = emptyList(),
         contactsDialog = false,
+        echoNotifications = null,
+        notificationMode = "active",
+        notificationIntervalMinutes = 15,
+        notificationPollSeconds = 60,
+        unifiedPushStatus = UnifiedPushStatus(),
         selectionMode = false,
         selectedMessages = emptySet(),
         outbox = emptyList(),
@@ -1115,14 +1242,21 @@ class AppViewModel(
             val allowRateOverride = runCatching {
                 opened.allowSendingWithoutRateLimit()
             }.getOrDefault(false)
+            val notificationMode = runCatching { opened.notificationMode() }.getOrDefault("active")
+            val notificationInterval = runCatching { opened.notificationIntervalMinutes() }.getOrDefault(15)
+            val notificationPoll = runCatching { opened.notificationPollSeconds() }.getOrDefault(60)
             _state.update {
                 it.copy(
                     tagline = tagline,
                     showTearline = showTearline,
                     showServiceMessages = showServiceMessages,
                     allowSendingWithoutRateLimit = allowRateOverride,
+                    notificationMode = notificationMode,
+                    notificationIntervalMinutes = notificationInterval,
+                    notificationPollSeconds = notificationPoll,
                 )
             }
+            updateNotificationScheduler()
             ensurePolicyParams(opened)
             loadEchoGroups(opened)
             _state.update { it.copy(syncing = true) }
@@ -1208,6 +1342,79 @@ class AppViewModel(
                 runCatching { other.sync() }
             }
         }
+        updateNotificationScheduler()
+    }
+
+    /** Reloads the Web Push/UnifiedPush status shown in Settings. */
+    fun refreshUnifiedPushStatus() {
+        val context = appContext ?: return
+        _state.update { it.copy(unifiedPushStatus = UnifiedPushRegistration.status(context)) }
+    }
+
+    /** Sends a pending UnifiedPush endpoint to the current node. */
+    private suspend fun syncPushEndpoint(opened: NetworkSession, context: android.content.Context) {
+        val endpoint = UnifiedPushRegistration.endpoint(context) ?: return
+        if (UnifiedPushRegistration.status(context).nodeStatus == "registered") return
+        opened.registerPushEndpoint(endpoint)
+            .onSuccess {
+                UnifiedPushRegistration.setNodeStatus(context, "registered")
+            }
+            .onFailure { error ->
+                UnifiedPushRegistration.setNodeStatus(context, "error", error.message ?: "push_register_failed")
+            }
+        refreshUnifiedPushStatus()
+    }
+
+    /** Result of the distributor registration dialog. */
+    fun onUnifiedPushRegistrationResult(success: Boolean, error: String?) {
+        val context = appContext ?: return
+        if (success) {
+            UnifiedPushRegistration.setNodeStatus(context, "pending")
+        } else {
+            UnifiedPushRegistration.setNodeStatus(context, "error", error ?: "registration_failed")
+        }
+        refreshUnifiedPushStatus()
+    }
+
+    /** Unregisters the device endpoint locally and on the current node. */
+    fun disableUnifiedPush() {
+        val context = appContext ?: return
+        val endpoint = UnifiedPushRegistration.endpoint(context)
+        val opened = networkSession
+        viewModelScope.launch {
+            if (endpoint != null && opened != null) {
+                runCatching { opened.unregisterPushEndpoint(endpoint) }
+            }
+            UnifiedPushRegistration.unregister(context)
+            refreshUnifiedPushStatus()
+        }
+    }
+
+    /** Retries the pending endpoint registration. */
+    fun retryUnifiedPush() {
+        val context = appContext ?: return
+        val opened = networkSession ?: return
+        viewModelScope.launch {
+            syncPushEndpoint(opened, context)
+        }
+    }
+
+    /** Recomputes whether any network wants the online service and its poll interval. */
+    private fun updateNotificationScheduler() {
+        val context = appContext ?: return
+        NotificationScheduler.ensurePeriodic(context)
+        viewModelScope.launch {
+            val online = sessions.values.mapNotNull { session ->
+                runCatching {
+                    if (session.notificationMode() == "online") session.notificationPollSeconds() else null
+                }.getOrNull()
+            }
+            NotificationScheduler.setOnline(
+                context,
+                online.isNotEmpty(),
+                online.minOrNull() ?: _state.value.notificationPollSeconds,
+            )
+        }
     }
 
     /** Returns the open session of [profile], opening and observing it once. */
@@ -1231,12 +1438,12 @@ class AppViewModel(
         if (networkSession === opened) networkSession = null
     }
 
-    /** Keeps the echo group of one network up to date (#15). */
+    /** Keeps the echo group and full subscription list of one network up to date (#15, #75). */
     private fun startGroupCollector(opened: NetworkSession) {
         groupJobs[opened.profile.id]?.cancel()
         groupJobs[opened.profile.id] = viewModelScope.launch {
             combine(
-                opened.database.echoDao().observeSubscribed(),
+                opened.database.echoDao().observeAll(),
                 opened.database.blogDao().observeAll(),
                 opened.database.messageDao().observeUnreadSummary(opened.profile.address),
             ) { echoes, blogs, unread ->
@@ -1259,8 +1466,9 @@ class AppViewModel(
                         rulesText = echo.rulesJson,
                     )
                 }
-            }.catch { }.collect { list ->
-                groupEchoes[opened.profile.id] = list
+            }.catch { }.collect { all ->
+                groupAllEchoes[opened.profile.id] = all
+                groupEchoes[opened.profile.id] = all.filter { it.isBlog || it.subscribed }
                 _state.update { state -> rebuildNetworkGroups(state) }
             }
         }
@@ -1282,9 +1490,38 @@ class AppViewModel(
                 endpoint = endpointLabel(profile.apiUrl),
                 isActive = profile.id == state.activeId,
                 echoes = echoes,
+                showInCommonList = showInCommon[profile.id] ?: true,
             )
         }
-        return state.copy(networks = groups)
+        val browserGroups = state.profiles.mapNotNull { profile ->
+            val all = groupAllEchoes[profile.id] ?: return@mapNotNull null
+            EchoBrowserGroupUi(
+                profileId = profile.id,
+                networkName = networkNameFromPolicyJson(profile.policyJson).ifBlank { profile.title },
+                address = profile.address,
+                echoes = all.filterNot { it.isBlog },
+            )
+        }
+        return state.copy(networks = groups, echoBrowserGroups = browserGroups)
+    }
+
+    /** Loads per-network visibility preferences from the vault (#75). */
+    private suspend fun loadShowInCommonPreferences() {
+        val profiles = runCatching { manager.profilesFirst() }.getOrDefault(emptyList())
+        val loaded = runCatching {
+            manager.showInCommonMap(profiles.map { it.id })
+        }.getOrDefault(emptyMap())
+        showInCommon.clear()
+        showInCommon.putAll(loaded)
+    }
+
+    /** Toggles whether a network contributes conferences to the common list (#75). */
+    fun setShowInCommonList(profileId: String, show: Boolean) {
+        showInCommon[profileId] = show
+        _state.update { state -> rebuildNetworkGroups(state) }
+        viewModelScope.launch {
+            runCatching { manager.setShowInCommonList(profileId, show) }
+        }
     }
 
     private fun collectSessionFlows(opened: NetworkSession) {
@@ -1390,6 +1627,24 @@ class AppViewModel(
                 }
             }
             launch {
+                combine(
+                    opened.database.contactDao().observeAll(),
+                    opened.database.nameDao().observeAll(),
+                ) { contacts, names ->
+                    val merged = names.associate { it.address to it.name }.toMutableMap()
+                    for (contact in contacts) {
+                        if (contact.name.isNotBlank() || !merged.containsKey(contact.address)) {
+                            merged[contact.address] = contact.name
+                        }
+                    }
+                    merged.entries
+                        .map { ContactUi(it.key, it.value) }
+                        .sortedWith(compareBy({ it.name.lowercase() }, { it.address }))
+                }.catch { }.collect { list ->
+                    _state.update { it.copy(mentionContacts = list) }
+                }
+            }
+            launch {
                 opened.database.outboxDao().observeAll().catch { }.collect { rows ->
                     _state.update {
                         it.copy(
@@ -1458,6 +1713,7 @@ class AppViewModel(
         groupJobs.clear()
         sessions.clear()
         groupEchoes.clear()
+        groupAllEchoes.clear()
         networkSession = null
         _state.update { it.copy(networks = emptyList(), clientRefill = ClientRefillUi()) }
     }
@@ -1508,6 +1764,7 @@ class AppViewModel(
             if (id == activeId) continue
             runCatching {
                 val outcome = opened.sync()
+                notifyNewMessages(opened, outcome)
                 collectSendErrors(outcome.errors + opened.drainErrors())
                 runCatching { opened.refreshEchoes() }
                 // A merge can renumber users of any network (#11).
@@ -1530,6 +1787,8 @@ class AppViewModel(
         _state.update { it.copy(syncing = true) }
         try {
             val outcome = opened.sync()
+            notifyNewMessages(opened, outcome)
+            appContext?.let { context -> syncPushEndpoint(opened, context) }
             AppLog.info(
                 LogCategory.APP,
                 "refresh ok",
@@ -1572,6 +1831,18 @@ class AppViewModel(
             _state.update {
                 it.copy(syncing = false, syncError = UiError.Failed(e.message ?: "Failed"))
             }
+        }
+    }
+
+    /** Shows local system notifications for messages that matched per-echo rules. */
+    private suspend fun notifyNewMessages(opened: NetworkSession, outcome: NetworkSession.SyncOutcome) {
+        val context = appContext ?: return
+        if (outcome.newMessages.isEmpty()) return
+        runCatching {
+            val candidates = MessageNotifications.candidates(opened, outcome.newMessages)
+            MessageNotifications.show(context, opened, candidates)
+        }.onFailure { e ->
+            AppLog.warn(LogCategory.APP, "message notifications failed", e.message.orEmpty())
         }
     }
 
@@ -1752,7 +2023,12 @@ class AppViewModel(
     )
 
     fun openNetworks() {
-        closeSession()
+        val current = _state.value.screen
+        if (current != AppScreen.Settings) {
+            networksReturnScreen = current
+        } else {
+            networksReturnScreen = AppScreen.Settings
+        }
         _state.update {
             it.copy(
                 screen = AppScreen.Networks,
@@ -1764,6 +2040,12 @@ class AppViewModel(
     }
 
     fun backFromNetworks() {
+        val returnTo = networksReturnScreen
+        networksReturnScreen = null
+        if (returnTo != null) {
+            _state.update { it.copy(screen = returnTo) }
+            return
+        }
         // Move through the screen history first (#8): with an open session the
         // network list is not a root screen.
         if (networkSession != null) {
@@ -1854,14 +2136,13 @@ class AppViewModel(
         viewModelScope.launch {
             val opened = networkSession ?: return@launch
             val echo = _state.value.echoes.firstOrNull { it.name == name } ?: return@launch
-            runCatching { opened.markRead(name, System.currentTimeMillis() / 1000) }
             _state.update {
                 it.copy(
                     screen = AppScreen.Echo,
                     selectedEcho = echo,
                     selectedBlog = null,
                     selectedMessage = null,
-                    messageView = EchoMessageView.All,
+                    messages = emptyList(),
                 )
             }
         }
@@ -1874,18 +2155,29 @@ class AppViewModel(
                 selectedEcho = null,
                 selectedBlog = null,
                 selectedMessage = null,
-                messageView = EchoMessageView.All,
                 messages = emptyList(),
             )
         }
     }
 
-    /** Switches the conversation list between all messages and file bundles (#9). */
-    fun setMessageView(view: EchoMessageView) = _state.update { it.copy(messageView = view) }
-
     /** Dedicated read-only screen for one message, including full-size attachments (#9). */
-    fun openMessage(message: MessageUi) =
+    fun openMessage(message: MessageUi) {
         _state.update { it.copy(screen = AppScreen.MessageDetail, selectedMessage = message) }
+        val opened = networkSession ?: return
+        if (message.echoName.isBlank()) return
+        viewModelScope.launch {
+            runCatching { opened.markMessagesRead(message.echoName, listOf(message.messageId)) }
+        }
+    }
+
+    /** Marks messages fully visible in an echo or netmail folder as read (#72). */
+    fun markMessagesRead(echoName: String, messageIds: List<String>) {
+        if (echoName.isBlank() || messageIds.isEmpty()) return
+        val opened = networkSession ?: return
+        viewModelScope.launch {
+            runCatching { opened.markMessagesRead(echoName, messageIds) }
+        }
+    }
 
     fun backFromMessage() = _state.update {
         it.copy(
@@ -1939,6 +2231,7 @@ class AppViewModel(
                 selectedEcho = echo,
                 compose = ComposeState(
                     subject = Quote.replySubject(message.subject),
+                    to = message.senderAddress,
                     body = if (quote.isBlank()) "" else "$quote\n\n",
                     replyToMessageId = message.messageId,
                     replyToLabel = label,
@@ -1962,6 +2255,7 @@ class AppViewModel(
             it.copy(
                 compose = compose.copy(
                     subject = "",
+                    to = "",
                     body = body,
                     replyToMessageId = null,
                     replyToLabel = "",
@@ -1994,6 +2288,10 @@ class AppViewModel(
     fun setComposeSubject(value: String) {
         _state.update { it.copy(compose = it.compose.copy(subject = value, error = null)) }
         revalidateCompose()
+    }
+
+    fun setComposeTo(value: String) {
+        _state.update { it.copy(compose = it.compose.copy(to = value, error = null)) }
     }
 
     fun setComposeBody(value: String) {
@@ -2251,6 +2549,7 @@ class AppViewModel(
                     MessageMapping.subjectFor(current.compose.subject, current.compose.attachments.map { it.name }),
                     current.compose.body.trim(),
                     replyToMessageId = current.compose.replyToMessageId,
+                    to = current.compose.to,
                     attachments = attachments,
                     announcement = current.compose.announcement,
                     tagline = current.compose.tagline,
@@ -2332,8 +2631,11 @@ class AppViewModel(
                     )
                 }
             } catch (e: Exception) {
+                val error = (e as? FmApiException)?.takeIf { it.status == 502 }
+                    ?.let { UiError.PolicyHidden }
+                    ?: UiError.Failed(e.message ?: "Failed")
                 _state.update {
-                    it.copy(add = it.add.copy(isLoading = false, error = UiError.Failed(e.message ?: "Failed")))
+                    it.copy(add = it.add.copy(isLoading = false, error = error))
                 }
             }
         }
@@ -2372,20 +2674,142 @@ class AppViewModel(
                 )
                 importedSeed = null
                 session.setPassword(password)
-                if (add.rememberPassword) passwordStore.save(password) else passwordStore.clear()
+                withContext(Dispatchers.IO) {
+                    if (add.rememberPassword) passwordStore.save(password) else passwordStore.clear()
+                }
                 _state.update {
                     it.copy(add = AddNetworkState(), unlocked = true, rememberPassword = add.rememberPassword)
                 }
                 openActiveSession()
             } catch (e: Exception) {
+                val error = (e as? FmApiException)?.takeIf { it.status == 502 }
+                    ?.let { UiError.PolicyRefused }
+                    ?: UiError.Failed(e.message ?: "Failed")
                 _state.update {
-                    it.copy(add = it.add.copy(isLoading = false, error = UiError.Failed(e.message ?: "Failed")))
+                    it.copy(add = it.add.copy(isLoading = false, error = error))
                 }
             }
         }
     }
 
     // ----------------------------------------------------------------- contacts
+
+    /** Opens the per-echo notification rule editor. */
+    fun openEchoNotifications() {
+        val echo = _state.value.selectedEcho ?: return
+        val opened = networkSession ?: return
+        viewModelScope.launch {
+            val rule = runCatching { opened.notificationRule(echo.name) }.getOrNull()
+            val users = rule?.fromUsersJson?.let { raw ->
+                runCatching {
+                    (messageJson.parseToJsonElement(raw) as JsonArray).mapNotNull { element ->
+                        val obj = element as? JsonObject ?: return@mapNotNull null
+                        val address = (obj["address"] as? JsonPrimitive)?.contentOrNull ?: return@mapNotNull null
+                        ContactUi(address, (obj["name"] as? JsonPrimitive)?.contentOrNull.orEmpty())
+                    }
+                }.getOrDefault(emptyList())
+            }.orEmpty()
+            _state.update {
+                it.copy(
+                    echoNotifications = EchoNotificationUi(
+                        echoName = echo.name,
+                        enabled = rule?.enabled ?: true,
+                        anyMessage = rule?.anyMessage ?: false,
+                        toMe = rule?.toMe ?: true,
+                        myThreads = rule?.myThreads ?: true,
+                        fromUsers = users,
+                    ),
+                )
+            }
+        }
+    }
+
+    fun closeEchoNotifications() = _state.update { it.copy(echoNotifications = null) }
+
+    fun setEchoNotificationsEnabled(value: Boolean) = _state.update {
+        it.copy(echoNotifications = it.echoNotifications?.copy(enabled = value))
+    }
+
+    fun setEchoNotificationsAny(value: Boolean) = _state.update {
+        it.copy(echoNotifications = it.echoNotifications?.copy(anyMessage = value))
+    }
+
+    fun setEchoNotificationsToMe(value: Boolean) = _state.update {
+        it.copy(echoNotifications = it.echoNotifications?.copy(toMe = value))
+    }
+
+    fun setEchoNotificationsMyThreads(value: Boolean) = _state.update {
+        it.copy(echoNotifications = it.echoNotifications?.copy(myThreads = value))
+    }
+
+    fun addEchoNotificationUser(contact: ContactUi) = _state.update { state ->
+        val rule = state.echoNotifications ?: return@update state
+        if (rule.fromUsers.any { it.address == contact.address }) return@update state
+        state.copy(echoNotifications = rule.copy(fromUsers = rule.fromUsers + contact))
+    }
+
+    fun removeEchoNotificationUser(address: String) = _state.update { state ->
+        val rule = state.echoNotifications ?: return@update state
+        state.copy(echoNotifications = rule.copy(fromUsers = rule.fromUsers.filterNot { it.address == address }))
+    }
+
+    fun saveEchoNotifications() {
+        val opened = networkSession ?: return
+        val rule = _state.value.echoNotifications ?: return
+        viewModelScope.launch {
+            val users = buildJsonArray {
+                rule.fromUsers.forEach { user ->
+                    add(buildJsonObject {
+                        put("address", user.address)
+                        put("name", user.name)
+                        put("thumbprint", "")
+                    })
+                }
+            }
+            runCatching {
+                opened.saveNotificationRule(
+                    NotificationRuleEntity(
+                        echoName = rule.echoName,
+                        enabled = rule.enabled,
+                        anyMessage = rule.anyMessage,
+                        toMe = rule.toMe,
+                        myThreads = rule.myThreads,
+                        fromUsersJson = users.toString(),
+                        updatedAt = System.currentTimeMillis(),
+                    ),
+                )
+            }.onSuccess {
+                _state.update { it.copy(echoNotifications = null) }
+            }.onFailure { error ->
+                _state.update {
+                    it.copy(syncError = UiError.Failed(error.message ?: "Failed"))
+                }
+            }
+        }
+    }
+
+    fun setNotificationMode(mode: String) {
+        val opened = networkSession ?: return
+        if (mode !in setOf("active", "periodic", "online", "off")) return
+        _state.update { it.copy(notificationMode = mode) }
+        viewModelScope.launch { runCatching { opened.setNotificationMode(mode) } }
+        updateNotificationScheduler()
+    }
+
+    fun setNotificationIntervalMinutes(value: Int) {
+        val opened = networkSession ?: return
+        val minutes = value.coerceAtLeast(15)
+        _state.update { it.copy(notificationIntervalMinutes = minutes) }
+        viewModelScope.launch { runCatching { opened.setNotificationIntervalMinutes(minutes) } }
+    }
+
+    fun setNotificationPollSeconds(value: Int) {
+        val opened = networkSession ?: return
+        val seconds = value.coerceAtLeast(10)
+        _state.update { it.copy(notificationPollSeconds = seconds) }
+        viewModelScope.launch { runCatching { opened.setNotificationPollSeconds(seconds) } }
+        updateNotificationScheduler()
+    }
 
     fun openContacts() = _state.update { it.copy(contactsDialog = true) }
 
@@ -2904,31 +3328,49 @@ class AppViewModel(
         _state.update { it.copy(screen = AppScreen.Echoes) }
     }
 
-    fun toggleSubscription(echoName: String, subscribed: Boolean) {
-        val opened = networkSession ?: return
+    fun toggleSubscription(profileId: String, echoName: String, subscribed: Boolean) {
+        val targetId = profileId.ifBlank { _state.value.activeId.orEmpty() }
+        if (targetId.isBlank()) return
         if (!subscribed) {
             viewModelScope.launch {
-                applySubscription(opened, echoName, false)
+                sessionForProfile(targetId)?.let { applySubscription(it, echoName, false) }
             }
             return
         }
         // An echo with rules needs the user's acceptance first: show the rules
         // instead of subscribing silently (the node answers `next: accept_rules`).
-        val rules = _state.value.allEchoes.firstOrNull { it.name == echoName }?.rulesText
+        val rules = _state.value.echoBrowserGroups
+            .firstOrNull { it.profileId == targetId }
+            ?.echoes?.firstOrNull { it.name == echoName }?.rulesText
             ?: _state.value.echoes.firstOrNull { it.name == echoName }?.rulesText
         if (!rules.isNullOrBlank()) {
-            _state.update { it.copy(rulesPrompt = RulesPromptUi(echoName, formatEchoRules(rules))) }
+            _state.update {
+                it.copy(rulesPrompt = RulesPromptUi(echoName, formatEchoRules(rules), targetId))
+            }
             return
         }
-        viewModelScope.launch { applySubscription(opened, echoName, true) }
+        viewModelScope.launch {
+            sessionForProfile(targetId)?.let { applySubscription(it, echoName, true) }
+        }
+    }
+
+    /** Returns the session of [profileId], opening it when needed. */
+    private suspend fun sessionForProfile(profileId: String): NetworkSession? {
+        sessions[profileId]?.let { return it }
+        val password = session.passwordOrNull() ?: return null
+        val profile = manager.profileById(profileId) ?: return null
+        return sessionFor(profile, password)
     }
 
     /** Accepts the rules shown in the prompt and subscribes. */
     fun confirmRulesPrompt() {
         val prompt = _state.value.rulesPrompt ?: return
-        val opened = networkSession ?: return
         _state.update { it.copy(rulesPrompt = null) }
-        viewModelScope.launch { applySubscription(opened, prompt.echoName, true) }
+        viewModelScope.launch {
+            val targetId = prompt.profileId.ifBlank { _state.value.activeId.orEmpty() }
+            val opened = sessionForProfile(targetId) ?: networkSession ?: return@launch
+            applySubscription(opened, prompt.echoName, true)
+        }
     }
 
     fun cancelRulesPrompt() = _state.update { it.copy(rulesPrompt = null) }
@@ -4074,7 +4516,7 @@ class AppViewModel(
         viewModelScope.launch {
             val opened = networkSession ?: return@launch
             val message = _state.value.netmail.firstOrNull { it.messageId == messageId } ?: return@launch
-            runCatching { opened.markRead(NetworkSession.NETMAIL_ECHO, System.currentTimeMillis() / 1000) }
+            runCatching { opened.markMessagesRead(NetworkSession.NETMAIL_ECHO, listOf(messageId)) }
             _state.update { it.copy(screen = AppScreen.NetmailDetail, selectedNetmail = message) }
         }
     }
@@ -4389,8 +4831,16 @@ class AppViewModel(
     }
 
     fun openSettings() {
+        val current = _state.value.screen
+        if (current != AppScreen.Settings &&
+            current != AppScreen.Logs &&
+            current != AppScreen.DataTransfer
+        ) {
+            settingsReturnScreen = current
+        }
         _state.update { it.copy(screen = AppScreen.Settings) }
         loadNodes()
+        refreshUnifiedPushStatus()
         val opened = networkSession ?: return
         viewModelScope.launch {
             val tagline = runCatching { opened.tagline() }.getOrDefault("")
@@ -4410,6 +4860,19 @@ class AppViewModel(
                 )
             }
         }
+    }
+
+    /** Leaves Settings and returns to the screen it was opened from. */
+    fun closeSettings() {
+        val state = _state.value
+        val fallback = when {
+            state.unlocked && state.activeProfile != null -> AppScreen.Echoes
+            manager.vaultExists() -> AppScreen.Unlock
+            else -> AppScreen.Networks
+        }
+        val target = settingsReturnScreen ?: fallback
+        settingsReturnScreen = null
+        _state.update { it.copy(screen = target) }
     }
 
     fun setTagline(value: String) {
@@ -4446,11 +4909,6 @@ class AppViewModel(
             runCatching { opened.requestVoucher(admin, node.address) }
                 .onFailure { err -> _state.update { state -> state.copy(syncError = UiError.Failed(err.message ?: "Failed")) } }
         }
-    }
-
-    fun deleteActiveNetwork() {
-        val id = _state.value.activeId ?: return
-        deleteProfile(id)
     }
 
     // ------------------------------------------------------------ keys import
@@ -4533,15 +4991,6 @@ class AppViewModel(
         val current = _state.value
         return session.isUnlocked || !manager.vaultExists() || current.profiles.isEmpty()
     }
-
-    /**
-     * Endpoint of the network being imported: the field wins because it is also
-     * how the node key gets pinned; a full export provides one on its own, so a
-     * keys export is the only format that really needs the field.
-     */
-    private fun parsedInviteFor(full: lan.fmnode.android.storage.ImportedFullBackup?): Invite? =
-        InviteParser.parse(_state.value.add.url)
-            ?: full?.nodeUrl?.let { InviteParser.parse(it) }
 
     /** Whether a full export belongs to the network that is currently open. */
     private fun canMergeIntoActive(full: lan.fmnode.android.storage.ImportedFullBackup): Boolean {
@@ -4633,10 +5082,20 @@ class AppViewModel(
         }
 
         val full = importFull
+        val keysInfo = if (full == null) {
+            runCatching { KeystoreExportCodec.exportInfo(text) }.getOrNull()
+        } else {
+            null
+        }
         // The endpoint comes from the field first, then from the export itself
-        // (fm-app writes `appUrl` into a full export). Only a keys export has
-        // neither and needs the field filled in.
-        val invite = parsedInviteFor(full)
+        // (Android keys exports now carry appUrl/apiUrl too; fm-app full exports
+        // carry appUrl). Only a legacy keys export needs the field filled in.
+        val exportedUrl = full?.nodeUrl
+            ?: keysInfo?.appUrl
+            ?: keysInfo?.apiUrl
+            ?: keysInfo?.nodeUrl
+        val invite = InviteParser.parse(_state.value.add.url)
+            ?: exportedUrl?.let { InviteParser.parse(it) }
         if (invite == null) {
             _state.update {
                 it.copy(
@@ -4717,15 +5176,16 @@ class AppViewModel(
                     address = full?.address ?: invite?.address ?: "",
                     displayName = full?.displayName ?: _state.value.add.displayName,
                     nodePublicKeyB64 = invite?.nodePublicKey?.let { Encoding.base64Encode(it) }
-                        ?: full?.nodePublicKeyB64,
-                    appUrl = invite?.appUrl ?: _state.value.add.url,
-                    apiUrl = invite?.apiUrl ?: _state.value.add.url,
+                        ?: full?.nodePublicKeyB64
+                        ?: keysInfo?.nodePublicKey,
+                    appUrl = invite?.appUrl ?: keysInfo?.appUrl ?: keysInfo?.nodeUrl ?: _state.value.add.url,
+                    apiUrl = invite?.apiUrl ?: keysInfo?.apiUrl ?: keysInfo?.nodeUrl ?: _state.value.add.url,
                     title = null,
                 )
                 session.setPassword(appPassword)
                 // The imported identity may use another password; a saved one
                 // would only cause a failed auto-unlock on the next start.
-                passwordStore.clear()
+                withContext(Dispatchers.IO) { passwordStore.clear() }
                 importedSeed = seed
                 importJsonText = null
                 importFull = null
@@ -4783,7 +5243,13 @@ class AppViewModel(
             val seed = manager.seedOf(profile, sessionPassword)
             val publicKey = CryptoService.publicKeyFromSeed(seed)
             val encrypted = KeyVault.encrypt(seed, password)
-            KeystoreExportCodec.encode(publicKey, encrypted)
+            KeystoreExportCodec.encode(
+                publicKey = publicKey,
+                encryptedSeed = encrypted,
+                appUrl = profile.appUrl,
+                apiUrl = profile.apiUrl,
+                nodePublicKey = profile.nodePublicKeyB64,
+            )
         }.getOrNull()
     }
 
@@ -4823,9 +5289,6 @@ class AppViewModel(
                 val voteType = VoteMapping.innerType(data)
                 if (voteType != "poster") continue
             }
-            // Attachment-only uploads without a body/echo context are not
-            // conversation messages: they are rendered as file bundles (#9).
-            if (row.isAttachmentOnly()) continue
             // A moderation message names the punished message in
             // `originalMessage.message_id`; the badge and the appeal action
             // belong to that message, not to the moderation notice itself.
@@ -4927,17 +5390,6 @@ class AppViewModel(
         )
     }
 
-    /**
-     * Uploads that carry files and nothing else (the shape fm-node uses for
-     * "just files, no letter") are shown as their own entry instead of an empty card.
-     */
-    private fun MessageRow.isAttachmentOnly(): Boolean {
-        val data = runCatching {
-            messageJson.parseToJsonElement(dataJson).jsonObject
-        }.getOrNull() ?: return false
-        return MessageMapping.isAttachmentOnly(data)
-    }
-
     private fun MessageRow.toUi(me: String, myName: String): MessageUi {
         val data = runCatching {
             messageJson.parseToJsonElement(dataJson).jsonObject
@@ -4999,6 +5451,7 @@ class AppViewModel(
             tearline = tearline,
             protocolType = service?.let { type },
             refillBefore = service?.refillBefore,
+            readAt = readAt,
         )
     }
 
@@ -5047,6 +5500,7 @@ class AppViewModel(
             passwordStore: PasswordStore = NoopPasswordStore,
             networkPreferences: NetworkPreferences? = null,
             networkMonitor: NetworkMonitor? = null,
+            appContext: Context? = null,
         ): ViewModelProvider.Factory =
             object : ViewModelProvider.Factory {
                 @Suppress("UNCHECKED_CAST")
@@ -5057,6 +5511,7 @@ class AppViewModel(
                         passwordStore,
                         networkPreferences,
                         networkMonitor,
+                        appContext,
                     ) as T
             }
     }

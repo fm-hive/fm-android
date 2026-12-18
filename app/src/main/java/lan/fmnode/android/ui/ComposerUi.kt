@@ -2,17 +2,21 @@ package lan.fmnode.android.ui
 
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.HelpOutline
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -22,6 +26,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.Checkbox
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -29,7 +34,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import lan.fmnode.android.R
@@ -190,7 +197,43 @@ fun ComposerBodyEditor(
     onBody: (String) -> Unit,
     attachments: List<AttachmentUi>,
     modifier: Modifier = Modifier,
+    mentionContacts: List<ContactUi> = emptyList(),
 ) {
+    var fieldValue by remember { mutableStateOf(TextFieldValue(body, TextRange(body.length))) }
+    var mentionItems by remember { mutableStateOf<List<ContactUi>>(emptyList()) }
+    LaunchedEffect(body) {
+        if (fieldValue.text != body) {
+            fieldValue = fieldValue.copy(text = body, selection = TextRange(body.length))
+        }
+    }
+    fun updateMention(value: TextFieldValue) {
+        val cursor = value.selection.start.coerceIn(0, value.text.length)
+        val before = value.text.substring(0, cursor)
+        val match = Regex("(?:^|\\s)@([^\\n@]*)$").find(before)
+        if (match == null) {
+            mentionItems = emptyList()
+            return
+        }
+        val query = match.groupValues[1].lowercase()
+        mentionItems = mentionContacts
+            .filter { item ->
+                query.isEmpty() || item.address.lowercase().contains(query) ||
+                    item.name.lowercase().contains(query)
+            }
+            .take(20)
+    }
+    fun selectMention(item: ContactUi) {
+        val cursor = fieldValue.selection.start.coerceIn(0, fieldValue.text.length)
+        val before = fieldValue.text.substring(0, cursor)
+        val match = Regex("(?:^|\\s)@([^\\n@]*)$").find(before) ?: return
+        val at = match.range.first + match.value.indexOf('@')
+        val inserted = "@${item.address} "
+        val text = fieldValue.text.substring(0, at) + inserted + fieldValue.text.substring(cursor)
+        val position = at + inserted.length
+        fieldValue = TextFieldValue(text, TextRange(position))
+        onBody(text)
+        mentionItems = emptyList()
+    }
     var preview by remember { mutableStateOf(false) }
     var help by remember { mutableStateOf(false) }
     if (help) {
@@ -242,13 +285,40 @@ fun ComposerBodyEditor(
                 )
             }
         } else {
-            OutlinedTextField(
-                value = body,
-                onValueChange = onBody,
-                label = { Text(stringResource(R.string.fm_editor_body)) },
-                placeholder = { Text(stringResource(R.string.fm_editor_bodyplaceholder)) },
-                modifier = Modifier.fillMaxWidth().weight(1f),
-            )
+            Box(Modifier.fillMaxWidth().weight(1f)) {
+                OutlinedTextField(
+                    value = fieldValue,
+                    onValueChange = { value ->
+                        fieldValue = value
+                        onBody(value.text)
+                        updateMention(value)
+                    },
+                    label = { Text(stringResource(R.string.fm_editor_body)) },
+                    placeholder = { Text(stringResource(R.string.fm_editor_bodyplaceholder)) },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                DropdownMenu(
+                    expanded = mentionItems.isNotEmpty(),
+                    onDismissRequest = { mentionItems = emptyList() },
+                ) {
+                    mentionItems.forEach { item ->
+                        DropdownMenuItem(
+                            text = {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text(item.name.ifBlank { item.address })
+                                    Spacer(Modifier.width(8.dp))
+                                    Text(
+                                        item.address,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                            },
+                            onClick = { selectMention(item) },
+                        )
+                    }
+                }
+            }
         }
     }
 }

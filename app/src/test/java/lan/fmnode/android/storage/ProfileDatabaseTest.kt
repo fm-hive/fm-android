@@ -69,7 +69,7 @@ class ProfileDatabaseTest {
             listOf(
                 message("m1", "General", ":0:2", 200), // unread
                 message("m2", "General", ":0:1", 300), // own message
-                message("m3", "General", ":0:2", 50), // older than last read
+                message("m3", "General", ":0:2", 50).copy(readAt = 50), // read
                 message("m4", "Tech", ":0:2", 1000), // unread
                 message("m5", "Off", ":0:2", 1000), // not subscribed
             ),
@@ -145,12 +145,29 @@ class ProfileDatabaseTest {
     }
 
     @Test
-    fun `marking an echo read resets its unread counter`() = runBlocking {
+    fun `marking a visible message read resets its unread counter`() = runBlocking {
         db.echoDao().upsertAll(listOf(echo("General", subscribed = true)))
-        db.messageDao().upsert(message("m1", "General", ":0:2", 200))
+        db.messageDao().upsertAll(
+            listOf(
+                message("m1", "General", ":0:2", 200),
+                message("m2", "General", ":0:2", 300),
+            ),
+        )
 
+        assertEquals(2, db.messageDao().observeUnreadSummary(":0:1").first().first().count)
+        db.messageDao().markRead("General", listOf("m1"), 1000, ":0:1")
         assertEquals(1, db.messageDao().observeUnreadSummary(":0:1").first().first().count)
-        db.echoDao().setLastRead("General", 300)
-        assertEquals(0, db.messageDao().observeUnreadSummary(":0:1").first().size)
+        val rows = db.messageDao().observeEchoRows("General").first()
+        assertEquals(1000L, rows.first { it.messageId == "m1" }.readAt)
+        assertNull(rows.first { it.messageId == "m2" }.readAt)
+    }
+
+    @Test
+    fun `marking read never rewrites own messages`() = runBlocking {
+        db.echoDao().upsertAll(listOf(echo("General", subscribed = true)))
+        db.messageDao().upsert(message("m1", "General", ":0:1", 200))
+
+        db.messageDao().markRead("General", listOf("m1"), 1000, ":0:1")
+        assertNull(db.messageDao().getByEchoAndId("General", "m1")?.readAt)
     }
 }

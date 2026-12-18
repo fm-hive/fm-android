@@ -6,6 +6,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import lan.fmnode.android.crypto.CryptoService
 import lan.fmnode.android.crypto.Encoding
+import lan.fmnode.android.storage.ProfileEntity
 
 class InviteUrlTest {
     @Test
@@ -44,6 +45,76 @@ class InviteUrlTest {
         for ((input, expected) in cases) {
             assertEquals(input, expected, InviteParser.appUrlToApiUrl(input))
         }
+    }
+
+    @Test
+    fun `invite builder uses the node key and node address`() {
+        val nodeSeed = CryptoService.generateSeed()
+        val userSeed = CryptoService.generateSeed()
+        val nodePub = CryptoService.publicKeyFromSeed(nodeSeed)
+        val userPub = CryptoService.publicKeyFromSeed(userSeed)
+        val kem = ByteArray(CryptoService.MLKEM_PUBLIC_KEY_SIZE) { (it % 251).toByte() }
+        val profile = ProfileEntity(
+            id = "p1",
+            title = "test",
+            appUrl = "https://fm.example.com/pre/app",
+            apiUrl = "https://fm.example.com/pre/api",
+            nodePublicKeyB64 = Encoding.base64Encode(nodePub),
+            address = ":0:1:2",
+            displayName = "",
+            isAdmin = false,
+            isModerator = false,
+            publicKeyB64 = Encoding.base64Encode(userPub),
+            encryptedSeedB64 = "",
+            seedSaltB64 = "",
+            seedIvB64 = "",
+            seedIterations = 1,
+            policyJson = "{\"kem_public_key\":\"${Encoding.base64Encode(kem)}\"}",
+            createdAt = 0,
+            lastSyncAt = null,
+        )
+        val invite = InviteParser.parse(buildInviteUrl(profile))!!
+        assertTrue(invite.nodePublicKey!!.contentEquals(nodePub))
+        assertTrue(invite.nodeKEMPublicKey!!.contentEquals(kem))
+        assertEquals(":0:1:0", invite.address)
+        // Regression: the scanner must not receive the user's Ed25519 key.
+        assertTrue(
+            !CryptoService.x25519PublicKeyFromEd25519(invite.nodePublicKey!!)
+                .contentEquals(CryptoService.x25519PublicKeyFromEd25519(userPub)),
+        )
+    }
+
+    @Test
+    fun `invite builder puts a voucher into the query`() {
+        val profile = ProfileEntity(
+            id = "p1",
+            title = "test",
+            appUrl = "https://fm.example.com/app",
+            apiUrl = "https://fm.example.com/api",
+            nodePublicKeyB64 = Encoding.base64Encode(CryptoService.publicKeyFromSeed(ByteArray(32) { 7 })),
+            address = ":0:1",
+            displayName = "",
+            isAdmin = false,
+            isModerator = false,
+            publicKeyB64 = Encoding.base64Encode(CryptoService.publicKeyFromSeed(ByteArray(32) { 9 })),
+            encryptedSeedB64 = "",
+            seedSaltB64 = "",
+            seedIvB64 = "",
+            seedIterations = 1,
+            policyJson = "{}",
+            createdAt = 0,
+            lastSyncAt = null,
+        )
+        val invite = InviteParser.parse(buildInviteUrl(profile, "voucher-123"))!!
+        assertEquals("voucher-123", invite.voucher)
+        assertEquals(":0:0", invite.address)
+    }
+
+    @Test
+    fun `node address is derived from the last user id segment`() {
+        assertEquals(":0:0", nodeAddressFromUser(":0:1"))
+        assertEquals(":0:1:0", nodeAddressFromUser(":0:1:2"))
+        assertEquals("", nodeAddressFromUser(""))
     }
 
     @Test

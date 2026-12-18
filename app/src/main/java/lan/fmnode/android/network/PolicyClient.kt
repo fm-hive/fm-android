@@ -128,7 +128,9 @@ class PolicyClient(private val api: FmApiClient) {
             if (voucher != null) put("voucher", voucher)
         }.toString()
 
-        val response = api.post("policy", data, auth = null)
+        // Registration can create a user and consume a single-use voucher:
+        // never replay it automatically on a 502/503/504.
+        val response = api.post("policy", data, auth = null, retryable = false)
         return when (response) {
             is JsonPrimitive -> Registration(address = response.content, name = name.trim())
             is JsonObject -> {

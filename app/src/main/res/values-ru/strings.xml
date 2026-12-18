@@ -348,4 +348,14 @@
     <string name="share_netmail_echo">Личные</string>
     <string name="share_failed">Не удалось поделиться сообщением</string>
 
+
+    <string name="error_policy_refused">Узел отклонил регистрацию (502). Возможно, приглашение отсутствует или устарело — отсканируйте новый QR-код с ваучером.</string>
+    <string name="error_policy_hidden">Узел скрыл API или требует приглашение (502). Проверьте URL узла и что QR-код содержит ключ узла.</string>
+    <string name="invite_qr_voucher_hint">Ваучер будет создан автоматически и добавлен в QR-код.</string>
+    <string name="error_saved_password_unavailable">Не удалось прочитать сохранённый пароль. Введите его вручную; при разблокировке он сохранится снова.</string>
+
+    <string name="reply_author_netmail">Ответить автору в netmail</string>
+    <string name="add_reaction">Добавить реакцию</string>
+    <string name="subscriptions_title">Подписки</string>
+    <string name="networks_show_in_common">Показывать конференции в общем списке</string>
 </resources>

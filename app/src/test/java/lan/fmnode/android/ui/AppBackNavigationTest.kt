@@ -15,6 +15,7 @@ import lan.fmnode.android.storage.Vault
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -49,7 +50,7 @@ class AppBackNavigationTest {
             attachForTests(db)
             setExistsForTests(true)
         }
-        session = Session().apply { setPassword("secret") }
+        session = Session()
         viewModel = AppViewModel(NetworkManager(vault), session)
     }
 
@@ -73,23 +74,29 @@ class AppBackNavigationTest {
     }
 
     @Test
-    fun messageViewToggleSwitchesBetweenAllAndAttachments() {
-        assertEquals(EchoMessageView.All, viewModel.state.value.messageView)
-
-        viewModel.setMessageView(EchoMessageView.Attachments)
-        assertEquals(EchoMessageView.Attachments, viewModel.state.value.messageView)
-
-        viewModel.setMessageView(EchoMessageView.All)
-        assertEquals(EchoMessageView.All, viewModel.state.value.messageView)
-    }
-
-    @Test
     fun backFromEchoClearsConversationState() {
         viewModel.backFromEcho()
 
         assertEquals(AppScreen.Echoes, viewModel.state.value.screen)
         assertNull(viewModel.state.value.selectedEcho)
         assertNull(viewModel.state.value.selectedMessage)
+    }
+
+    @Test
+    fun replyToEchoMessageAsNetmailOpensComposerForAuthor() {
+        val message = sampleMessage().copy(
+            senderName = "Alice",
+            senderAddress = ":0:2",
+            subject = "Hello",
+            body = "Body text",
+            echoName = "General",
+        )
+        viewModel.replyToNetmailMessage(message)
+
+        val state = viewModel.state.value
+        assertEquals(AppScreen.NetmailCompose, state.screen)
+        assertEquals(":0:2", state.netmailCompose.recipient)
+        assertTrue(state.netmailCompose.subject.startsWith("Re:"))
     }
 
     private fun sampleMessage() = MessageUi(

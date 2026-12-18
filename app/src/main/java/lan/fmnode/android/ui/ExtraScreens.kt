@@ -574,9 +574,9 @@ internal fun decodeDataUrl(url: String): androidx.compose.ui.graphics.ImageBitma
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun EchoBrowserScreen(
-    echoes: List<EchoUi>,
+    groups: List<EchoBrowserGroupUi>,
     onBack: () -> Unit,
-    onToggle: (String, Boolean) -> Unit,
+    onToggle: (String, String, Boolean) -> Unit,
     onCreateLocal: () -> Unit,
     onRemoteSubscribe: () -> Unit = {},
 ) {
@@ -611,7 +611,7 @@ fun EchoBrowserScreen(
             )
         },
     ) { padding ->
-        if (echoes.isEmpty()) {
+        if (groups.all { it.echoes.isEmpty() }) {
             Box(Modifier.fillMaxSize().padding(padding).padding(24.dp), contentAlignment = Alignment.Center) {
                 Text(
                     text = stringResource(R.string.echoes_empty),
@@ -630,26 +630,45 @@ fun EchoBrowserScreen(
             ),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            items(echoes, key = { it.name }) { echo ->
-                Card(Modifier.fillMaxWidth()) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth().padding(12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Column(Modifier.weight(1f)) {
-                            Text(echo.name, fontWeight = FontWeight.SemiBold)
-                            if (echo.description.isNotBlank()) {
-                                Text(
-                                    text = echo.description,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
-                        }
-                        Switch(
-                            checked = echo.subscribed,
-                            onCheckedChange = { checked -> onToggle(echo.name, checked) },
+            groups.forEach { group ->
+                if (group.echoes.isEmpty()) return@forEach
+                item(key = "header:${group.profileId}") {
+                    Column(Modifier.fillMaxWidth().padding(top = 6.dp, bottom = 2.dp)) {
+                        Text(
+                            text = group.networkName,
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
                         )
+                        if (group.address.isNotBlank()) {
+                            Text(
+                                text = group.address,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
+                items(group.echoes, key = { "${group.profileId}:${it.name}" }) { echo ->
+                    Card(Modifier.fillMaxWidth()) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text(echo.name, fontWeight = FontWeight.SemiBold)
+                                if (echo.description.isNotBlank()) {
+                                    Text(
+                                        text = echo.description,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                            }
+                            Switch(
+                                checked = echo.subscribed,
+                                onCheckedChange = { checked -> onToggle(group.profileId, echo.name, checked) },
+                            )
+                        }
                     }
                 }
             }

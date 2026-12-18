@@ -15,10 +15,13 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import lan.fmnode.android.ui.AppViewModel
 import lan.fmnode.android.ui.ClientSyncCallbacks
+import lan.fmnode.android.ui.ComposeCallbacks
 import lan.fmnode.android.ui.EchoActionsCallbacks
+import lan.fmnode.android.ui.EchoNotificationCallbacks
 import lan.fmnode.android.ui.FeedSettingsCallbacks
 import lan.fmnode.android.ui.FmRoot
 import lan.fmnode.android.ui.NetworkSettingsCallbacks
+import lan.fmnode.android.ui.NotificationSettingsCallbacks
 import lan.fmnode.android.ui.ScanPurpose
 import lan.fmnode.android.ui.theme.FmTheme
 
@@ -44,6 +47,7 @@ class MainActivity : ComponentActivity() {
                         container.passwordStore,
                         container.networkPreferences,
                         container.networkMonitor,
+                        applicationContext,
                     ),
                 )
                 val state by viewModel.state.collectAsStateWithLifecycle()
@@ -128,11 +132,14 @@ class MainActivity : ComponentActivity() {
                     onSaveBlogPost = viewModel::saveBlogPost,
                     onBackFromBlogCompose = viewModel::backFromBlogCompose,
                     onOpenCompose = viewModel::openCompose,
-                    onBackFromCompose = viewModel::backFromCompose,
-                    onComposeSubject = viewModel::setComposeSubject,
-                    onComposeBody = viewModel::setComposeBody,
-                    onComposeAnnouncement = viewModel::setComposeAnnouncement,
-                    onSendCompose = viewModel::sendCompose,
+                    compose = ComposeCallbacks(
+                        onBack = viewModel::backFromCompose,
+                        onSubject = viewModel::setComposeSubject,
+                        onTo = viewModel::setComposeTo,
+                        onBody = viewModel::setComposeBody,
+                        onAnnouncement = viewModel::setComposeAnnouncement,
+                        onSend = viewModel::sendCompose,
+                    ),
                     onOpenNetmail = viewModel::openNetmail,
                     onOpenSettings = viewModel::openSettings,
                     onNetmailFolder = viewModel::selectNetmailFolder,
@@ -153,7 +160,6 @@ class MainActivity : ComponentActivity() {
                     onNetmailBody = viewModel::setNetmailBody,
                     onSendNetmail = viewModel::sendNetmailCompose,
                     onSelectEchoTab = viewModel::backFromEcho,
-                    onDeleteActiveNetwork = viewModel::deleteActiveNetwork,
                     onImportKeys = { importLauncher.launch(arrayOf("application/json", "text/plain")) },
                     onImportPassword = viewModel::confirmImportPassword,
                     onCancelImport = viewModel::cancelImport,
@@ -183,6 +189,9 @@ class MainActivity : ComponentActivity() {
                         onShowServiceMessages = viewModel::setShowServiceMessages,
                         onOpenLogs = viewModel::openLogs,
                         onOpenDataTransfer = viewModel::openDataTransfer,
+                        onCloseSettings = viewModel::closeSettings,
+                        onMessagesRead = viewModel::markMessagesRead,
+                        onSetShowInCommonList = viewModel::setShowInCommonList,
                         networkSettings = NetworkSettingsCallbacks(
                             proxy = state.proxy,
                             network = state.network,
@@ -191,6 +200,31 @@ class MainActivity : ComponentActivity() {
                             onHost = viewModel::setProxyHost,
                             onPort = viewModel::setProxyPort,
                             onSave = viewModel::saveProxySettings,
+                        ),
+                        echoNotifications = EchoNotificationCallbacks(
+                            onOpen = viewModel::openEchoNotifications,
+                            onClose = viewModel::closeEchoNotifications,
+                            onEnabled = viewModel::setEchoNotificationsEnabled,
+                            onAny = viewModel::setEchoNotificationsAny,
+                            onToMe = viewModel::setEchoNotificationsToMe,
+                            onMyThreads = viewModel::setEchoNotificationsMyThreads,
+                            onAddUser = viewModel::addEchoNotificationUser,
+                            onRemoveUser = viewModel::removeEchoNotificationUser,
+                            onSave = viewModel::saveEchoNotifications,
+                        ),
+                        notificationSettings = NotificationSettingsCallbacks(
+                            onMode = viewModel::setNotificationMode,
+                            onIntervalMinutes = viewModel::setNotificationIntervalMinutes,
+                            onPollSeconds = viewModel::setNotificationPollSeconds,
+                            onEnableUnifiedPush = {
+                                lan.fmnode.android.notifications.UnifiedPushRegistration.register(
+                                    this@MainActivity,
+                                ) { success, error ->
+                                    viewModel.onUnifiedPushRegistrationResult(success, error)
+                                }
+                            },
+                            onDisableUnifiedPush = viewModel::disableUnifiedPush,
+                            onRetryUnifiedPush = viewModel::retryUnifiedPush,
                         ),
                         clientSync = ClientSyncCallbacks(
                             state = state.clientRefill,
@@ -289,7 +323,9 @@ class MainActivity : ComponentActivity() {
                     onSubmitExcomm = viewModel::submitExcommunicate,
                     onOpenEchoBrowser = viewModel::openEchoBrowser,
                     onCloseEchoBrowser = viewModel::closeEchoBrowser,
-                    onToggleSubscription = viewModel::toggleSubscription,
+                    onToggleSubscription = { profileId, echoName, subscribed ->
+                        viewModel.toggleSubscription(profileId, echoName, subscribed)
+                    },
                     onAcceptPolicyResign = viewModel::acceptPolicyResign,
                     onCancelPolicyResign = viewModel::cancelPolicyResign,
                     onExportKeys = { password ->
@@ -314,7 +350,6 @@ class MainActivity : ComponentActivity() {
                     onClearBackup = viewModel::clearBackupMessage,
                     onOpenMessage = viewModel::openMessage,
                     onBackFromMessage = viewModel::backFromMessage,
-                    onChangeMessageView = viewModel::setMessageView,
                     onBackToRoot = { finish() },
                     onDismissSendErrors = viewModel::dismissSendErrors,
                     onDismissAddressNotice = viewModel::dismissAddressNotice,

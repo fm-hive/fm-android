@@ -14,6 +14,7 @@ import kotlinx.coroutines.withTimeout
 import lan.fmnode.android.network.NetworkManager
 import lan.fmnode.android.session.Session
 import lan.fmnode.android.storage.AppDatabase
+import lan.fmnode.android.storage.PasswordLoadResult
 import lan.fmnode.android.storage.PasswordStore
 import lan.fmnode.android.storage.Vault
 import org.junit.After
@@ -104,6 +105,52 @@ class AppViewModelAutoUnlockTest {
         assertEquals(AppScreen.Unlock, state.screen)
     }
 
+    @Test
+    fun `a transient saved-password read error is retried before showing the form`() = runBlocking {
+        val store = ScriptedPasswordStore(
+            PasswordLoadResult.Error(IllegalStateException("keystore busy")),
+            PasswordLoadResult.Error(IllegalStateException("keystore busy")),
+            PasswordLoadResult.Saved(""),
+        )
+        val viewModel = AppViewModel(
+            NetworkManager(vault),
+            session,
+            store,
+            savedPasswordRetryDelayMs = 0,
+        )
+
+        val state = settled(viewModel) { it.unlocked }
+        assertTrue(state.unlocked)
+        assertTrue(state.rememberPassword)
+        assertNull(state.unlockError)
+        assertEquals(3, store.loads)
+        assertEquals(0, store.clears)
+    }
+
+    @Test
+    fun `a persistent saved-password read error keeps the saved entry and checkbox`() = runBlocking {
+        val store = ScriptedPasswordStore(
+            PasswordLoadResult.Error(IllegalStateException("keystore busy")),
+            PasswordLoadResult.Error(IllegalStateException("keystore busy")),
+            PasswordLoadResult.Error(IllegalStateException("keystore busy")),
+        )
+        val viewModel = AppViewModel(
+            NetworkManager(vault),
+            session,
+            store,
+            savedPasswordRetryDelayMs = 0,
+        )
+
+        val state = settled(viewModel)
+        assertFalse(state.unlocked)
+        assertFalse(state.autoUnlocking)
+        assertTrue(state.rememberPassword)
+        assertEquals(UiError.SavedPasswordUnavailable, state.unlockError)
+        assertEquals(AppScreen.Unlock, state.screen)
+        assertEquals(3, store.loads)
+        assertEquals(0, store.clears)
+    }
+
     private class MemoryPasswordStore(var saved: String? = null) : PasswordStore {
         override fun load(): String? = saved
         override fun save(password: String) {
@@ -112,6 +159,21 @@ class AppViewModelAutoUnlockTest {
 
         override fun clear() {
             saved = null
+        }
+    }
+
+    private class ScriptedPasswordStore(vararg results: PasswordLoadResult) : PasswordStore {
+        private val queue = ArrayDeque(results.toList())
+        var loads = 0
+        var clears = 0
+        override fun load(): String? = null
+        override fun loadResult(): PasswordLoadResult {
+            loads++
+            return queue.removeFirstOrNull() ?: PasswordLoadResult.Error(IllegalStateException("no more results"))
+        }
+        override fun save(password: String) = Unit
+        override fun clear() {
+            clears++
         }
     }
 }

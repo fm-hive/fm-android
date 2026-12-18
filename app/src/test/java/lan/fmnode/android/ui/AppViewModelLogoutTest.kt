@@ -57,8 +57,15 @@ class AppViewModelLogoutTest {
 
     @Test
     fun coldStartWithExistingVaultAsksForPassword() {
-        val viewModel = AppViewModel(NetworkManager(vault), session)
+        val viewModel = AppViewModel(NetworkManager(vault), Session())
         assertEquals(AppScreen.Unlock, viewModel.state.value.screen)
+    }
+
+    @Test
+    fun aRecreatedViewModelRestoresAnAlreadyUnlockedSession() {
+        val viewModel = AppViewModel(NetworkManager(vault), session)
+        assertTrue(viewModel.state.value.unlocked)
+        assertTrue(viewModel.state.value.screen != AppScreen.Unlock)
     }
 
     @Test

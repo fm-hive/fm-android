@@ -1,3 +1,7 @@
+import com.android.build.api.variant.impl.VariantOutputImpl
+import java.io.File
+import java.util.Properties
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.android)
@@ -6,15 +10,32 @@ plugins {
     alias(libs.plugins.ksp)
 }
 
-val releaseKeystore = System.getenv("ANDROID_KEYSTORE_FILE")
-val releaseKeystorePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD")
-val releaseKeyAlias = System.getenv("ANDROID_KEY_ALIAS")
-val releaseKeyPassword = System.getenv("ANDROID_KEY_PASSWORD")
+val appVersionCode = 8
+val appVersionName = "0.4.4"
+
+// Release signing can come from CI env vars or from an untracked local
+// keystore.properties (used by Android Studio / local release builds).
+val keystoreProperties = Properties().apply {
+    val file = rootProject.file("keystore.properties")
+    if (file.exists()) file.inputStream().use { load(it) }
+}
+fun releaseProperty(env: String, prop: String): String? =
+    System.getenv(env)?.takeIf { it.isNotBlank() }
+        ?: keystoreProperties.getProperty(prop)?.takeIf { it.isNotBlank() }
+
+val releaseKeystore = releaseProperty("ANDROID_KEYSTORE_FILE", "storeFile")
+val releaseKeystorePassword = releaseProperty("ANDROID_KEYSTORE_PASSWORD", "storePassword")
+val releaseKeyAlias = releaseProperty("ANDROID_KEY_ALIAS", "keyAlias")
+val releaseKeyPassword = releaseProperty("ANDROID_KEY_PASSWORD", "keyPassword")
+val releaseKeystoreFile = releaseKeystore?.let { path ->
+    val file = File(path)
+    if (file.isAbsolute) file else rootProject.file(path)
+}
 val hasReleaseSigning = !releaseKeystore.isNullOrBlank() &&
     !releaseKeystorePassword.isNullOrBlank() &&
     !releaseKeyAlias.isNullOrBlank() &&
     !releaseKeyPassword.isNullOrBlank() &&
-    file(releaseKeystore).exists()
+    releaseKeystoreFile?.exists() == true
 
 android {
     namespace = "lan.fmnode.android"
@@ -24,8 +45,8 @@ android {
         applicationId = "lan.fmnode.android"
         minSdk = 26
         targetSdk = 36
-        versionCode = 3
-        versionName = "0.3.0"
+        versionCode = appVersionCode
+        versionName = appVersionName
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -33,7 +54,7 @@ android {
     signingConfigs {
         if (hasReleaseSigning) {
             create("release") {
-                storeFile = file(releaseKeystore!!)
+                storeFile = releaseKeystoreFile!!
                 storePassword = releaseKeystorePassword
                 keyAlias = releaseKeyAlias
                 keyPassword = releaseKeyPassword
@@ -67,6 +88,27 @@ android {
     }
 }
 
+androidComponents {
+    onVariants(selector().withBuildType("release")) { variant ->
+        variant.outputs.forEach { output ->
+            val version = output.versionName.orNull ?: appVersionName
+            (output as? VariantOutputImpl)?.outputFileName?.set("FMClient-$version.apk")
+        }
+    }
+}
+
+// Builds the signed release APK and copies it to app/release/FMClient-<version>.apk
+// (the same folder the Android Studio wizard used previously).
+tasks.register<Copy>("exportReleaseApk") {
+    group = "build"
+    description = "Builds and exports app/release/FMClient-<versionName>.apk"
+    dependsOn("assembleRelease")
+    from(layout.buildDirectory.dir("outputs/apk/release")) {
+        include("FMClient-${appVersionName}.apk", "output-metadata.json")
+    }
+    into(rootProject.layout.projectDirectory.dir("app/release"))
+}
+
 ksp {
     arg("room.schemaLocation", "$projectDir/schemas")
 }
@@ -92,6 +134,7 @@ dependencies {
     implementation(libs.okhttp)
     implementation(libs.sqlcipher)
     implementation(libs.bouncycastle)
+    implementation(libs.unifiedpush)
     implementation(libs.markdown)
     implementation(libs.androidx.camera.core)
     implementation(libs.androidx.camera.camera2)

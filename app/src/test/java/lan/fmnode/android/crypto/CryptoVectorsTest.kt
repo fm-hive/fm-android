@@ -110,6 +110,18 @@ class CryptoVectorsTest {
     }
 
     @Test
+    fun `HKDF-SHA256 matches RFC 5869 test vector`() {
+        val ikm = ByteArray(22) { 0x0b }
+        val salt = Encoding.fromHex("000102030405060708090a0b0c")
+        val info = Encoding.fromHex("f0f1f2f3f4f5f6f7f8f9")
+        val okm = CryptoService.hkdfSha256(ikm, salt, info, 42)
+        assertEquals(
+            "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865",
+            Encoding.toHex(okm),
+        )
+    }
+
+    @Test
     fun `ML-KEM key derivation matches fm-go and fm-app`() {
         val seed = objHex(pq, "recipient_seed")
         assertArrayEquals(objHex(pq, "mlkem_seed"), CryptoService.deriveMlkemSeed(seed))

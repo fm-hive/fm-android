@@ -1,7 +1,8 @@
 package lan.fmnode.android.crypto
 
-import java.security.MessageDigest
 import java.util.Base64
+import org.bouncycastle.crypto.digests.SHA256Digest
+import org.bouncycastle.crypto.digests.SHA512Digest
 
 /** Hex and base64 helpers matching the fm-app conventions (base64url without padding). */
 object Encoding {
@@ -38,9 +39,19 @@ object Encoding {
 
     fun base64Decode(text: String): ByteArray = Base64.getDecoder().decode(text)
 
-    fun sha256(bytes: ByteArray): ByteArray =
-        MessageDigest.getInstance("SHA-256").digest(bytes)
+    fun sha256(bytes: ByteArray): ByteArray {
+        val digest = SHA256Digest()
+        digest.update(bytes, 0, bytes.size)
+        val out = ByteArray(digest.digestSize)
+        digest.doFinal(out, 0)
+        return out
+    }
 
-    fun sha512(bytes: ByteArray): ByteArray =
-        MessageDigest.getInstance("SHA-512").digest(bytes)
+    fun sha512(bytes: ByteArray): ByteArray {
+        val digest = SHA512Digest()
+        digest.update(bytes, 0, bytes.size)
+        val out = ByteArray(digest.digestSize)
+        digest.doFinal(out, 0)
+        return out
+    }
 }

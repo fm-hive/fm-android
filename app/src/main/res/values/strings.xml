@@ -348,4 +348,14 @@
     <string name="share_netmail_echo">Netmail</string>
     <string name="share_failed">Could not share the message</string>
 
+
+    <string name="error_policy_refused">The node refused registration (502). The invite may be missing or expired — scan a fresh voucher QR code.</string>
+    <string name="error_policy_hidden">The node hid the API or requires an invitation (502). Check the node URL and that the QR code contains the node key.</string>
+    <string name="invite_qr_voucher_hint">A voucher is created automatically and included in the QR code.</string>
+    <string name="error_saved_password_unavailable">Could not read the saved password. Enter it manually; it will be saved again when unlocked.</string>
+
+    <string name="reply_author_netmail">Reply to author in netmail</string>
+    <string name="add_reaction">Add reaction</string>
+    <string name="subscriptions_title">Subscriptions</string>
+    <string name="networks_show_in_common">Show conferences in the common list</string>
 </resources>

@@ -28,11 +28,13 @@ import kotlinx.serialization.json.put
 import lan.fmnode.android.crypto.CryptoService
 import lan.fmnode.android.crypto.Encoding
 import lan.fmnode.android.log.AppLog
+import lan.fmnode.android.notifications.AddressMap
 import lan.fmnode.android.log.LogCategory
 import lan.fmnode.android.storage.BlogEntity
 import lan.fmnode.android.storage.BlogPostEntity
 import lan.fmnode.android.storage.EchoEntity
 import lan.fmnode.android.storage.MessageEntity
+import lan.fmnode.android.storage.NotificationRuleEntity
 import lan.fmnode.android.storage.MetaEntity
 import lan.fmnode.android.storage.NameEntity
 import lan.fmnode.android.storage.OutboxEntity
@@ -141,7 +143,13 @@ class NetworkSession(
     private val auth = ApiKeys(seed, publicKey)
     private val json = Json { ignoreUnknownKeys = true }
 
-    data class SyncOutcome(val received: Int, val acknowledged: Int, val errors: List<String>)
+    data class SyncOutcome(
+        val received: Int,
+        val acknowledged: Int,
+        val errors: List<String>,
+        /** Newly stored messages of this poll, for local notifications. */
+        val newMessages: List<MessageEntity> = emptyList(),
+    )
 
     data class SendResult(val queued: Boolean, val needsKey: Boolean = false)
 
@@ -353,6 +361,16 @@ class NetworkSession(
         database.echoDao().setLastRead(echoName, timestamp)
     }
 
+    /** Marks the messages that were fully visible on screen as read (#72). */
+    suspend fun markMessagesRead(echoName: String, messageIds: Collection<String>) {
+        if (messageIds.isEmpty()) return
+        val unique = messageIds.distinct()
+        val now = System.currentTimeMillis() / 1000
+        unique.chunked(500).forEach { chunk ->
+            database.messageDao().markRead(echoName, chunk, now, profile.address)
+        }
+    }
+
     /**
      * Deletes the local copy of one echo: stored messages and the read mark.
      * The subscription stays, so new messages keep arriving (#388).
@@ -486,6 +504,7 @@ class NetworkSession(
         var received = 0
         val errors = mutableListOf<String>()
         val incoming = mutableListOf<JsonObject>()
+        val newMessages = mutableListOf<MessageEntity>()
         var echoRefreshNeeded = false
         for (element in obj["messages"] as? JsonArray ?: JsonArray(emptyList())) {
             val message = element as? JsonObject ?: continue
@@ -494,6 +513,17 @@ class NetworkSession(
                 is Incoming.Stored -> {
                     received++
                     incoming += message
+                    if (result.isNew) {
+                        val echoName = if (message.string("type") == "netmail") {
+                            NETMAIL_ECHO
+                        } else {
+                            message.string("echo_name") ?: message.string("echo") ?: ""
+                        }
+                        val id = message.string("message_id") ?: ""
+                        if (echoName.isNotEmpty() && id.isNotEmpty()) {
+                            database.messageDao().getByEchoAndId(echoName, id)?.let { newMessages += it }
+                        }
+                    }
                 }
                 // An edit replaces an existing message instead of creating a
                 // new one. It is not a new "received" message, but other
@@ -523,7 +553,7 @@ class NetworkSession(
             "received=$received acked=$acknowledged errors=${errors.size} " +
                 "clientSync=$clientSyncEnabled elapsed=${System.currentTimeMillis() - startedAt}ms",
         )
-        return SyncOutcome(received, acknowledged, errors)
+        return SyncOutcome(received, acknowledged, errors, newMessages)
     }
 
     // ------------------------------------------------------------------ sending
@@ -597,6 +627,7 @@ class NetworkSession(
         subject: String,
         body: String,
         replyToMessageId: String? = null,
+        to: String = "",
         attachments: JsonArray? = null,
         announcement: Boolean = false,
         tagline: String = "",
@@ -609,6 +640,7 @@ class NetworkSession(
             put("body", body)
             put("timestamp", nowSeconds())
             put("sender_name", senderName())
+            if (to.isNotBlank()) put("to", to.trim())
             if (replyToMessageId != null) put("reply_to_message_id", replyToMessageId)
             if (attachments != null && attachments.isNotEmpty()) put("attachments", attachments)
             // Always sent: an empty value removes the default tagline for this
@@ -683,6 +715,28 @@ class NetworkSession(
             "Voucher request",
             "Please send a voucher for the open node $openNodeAddress",
         )
+    }
+
+    /** Registers a UnifiedPush endpoint for this profile (idempotent). */
+    suspend fun registerPushEndpoint(endpoint: String): Result<Unit> = runCatching {
+        if (endpoint.isBlank()) return@runCatching
+        val data = buildJsonObject {
+            put("action", "register")
+            put("endpoint", endpoint)
+            put("device_id", clientId())
+        }.toString()
+        api.post("push", data, auth)
+    }
+
+    /** Removes a UnifiedPush endpoint from this profile's node. */
+    suspend fun unregisterPushEndpoint(endpoint: String): Result<Unit> = runCatching {
+        if (endpoint.isBlank()) return@runCatching
+        val data = buildJsonObject {
+            put("action", "unregister")
+            put("endpoint", endpoint)
+            put("device_id", clientId())
+        }.toString()
+        api.post("push", data, auth)
     }
 
     /** Asks the node to deliver the public key of [address] to us. */
@@ -1196,6 +1250,38 @@ class NetworkSession(
      * Whether protocol/service messages (refill, elections, change_policy, ...)
      * are listed in the echo feed. Off by default, like fm-app.
      */
+    /** Local per-echo notification rule. */
+    suspend fun notificationRule(echoName: String): NotificationRuleEntity? =
+        database.notificationRuleDao().get(echoName)
+
+    suspend fun saveNotificationRule(rule: NotificationRuleEntity) =
+        database.notificationRuleDao().upsert(rule)
+
+    /** active | periodic | online | off */
+    suspend fun notificationMode(): String =
+        database.metaDao().get(META_NOTIFICATION_MODE) ?: "active"
+
+    suspend fun setNotificationMode(mode: String) =
+        database.metaDao().put(MetaEntity(META_NOTIFICATION_MODE, mode))
+
+    suspend fun notificationIntervalMinutes(): Int =
+        (database.metaDao().get(META_NOTIFICATION_INTERVAL_MINUTES) ?: "15").toIntOrNull()?.coerceAtLeast(15) ?: 15
+
+    suspend fun setNotificationIntervalMinutes(minutes: Int) =
+        database.metaDao().put(MetaEntity(META_NOTIFICATION_INTERVAL_MINUTES, minutes.coerceAtLeast(15).toString()))
+
+    suspend fun lastNotificationCheckAt(): Long =
+        (database.metaDao().get(META_LAST_NOTIFICATION_CHECK) ?: "0").toLongOrNull() ?: 0L
+
+    suspend fun setLastNotificationCheckAt(value: Long) =
+        database.metaDao().put(MetaEntity(META_LAST_NOTIFICATION_CHECK, value.toString()))
+
+    suspend fun notificationPollSeconds(): Int =
+        (database.metaDao().get(META_NOTIFICATION_POLL_SECONDS) ?: "60").toIntOrNull()?.coerceAtLeast(10) ?: 60
+
+    suspend fun setNotificationPollSeconds(seconds: Int) =
+        database.metaDao().put(MetaEntity(META_NOTIFICATION_POLL_SECONDS, seconds.coerceAtLeast(10).toString()))
+
     suspend fun showServiceMessages(): Boolean =
         settingsFlag(META_SHOW_SERVICE_MESSAGES, default = false)
 
@@ -2439,7 +2525,7 @@ class NetworkSession(
     private sealed interface Incoming {
         data object Ignored : Incoming
         data object Internal : Incoming
-        data object Stored : Incoming
+        data class Stored(val isNew: Boolean) : Incoming
         /** A plain message update that replaced an existing message. */
         data object Updated : Incoming
         data class Error(val text: String) : Incoming
@@ -2456,6 +2542,19 @@ class NetworkSession(
 
         if (dataJson.isNullOrEmpty() && !jws.isNullOrEmpty()) {
             dataJson = CryptoService.jwsPayload(jws)
+        }
+
+        if (type == "merge_address_map") {
+            val raw = msg["data"]?.let { if (it is JsonPrimitive) it.content else it.toString() }
+                ?: jws?.let { CryptoService.jwsPayload(it) }
+            if (!raw.isNullOrBlank()) {
+                runCatching {
+                    val data = json.parseToJsonElement(raw).jsonObject
+                    val entries = data["entries"] as? JsonArray ?: JsonArray(emptyList())
+                    AddressMap.apply(this, entries)
+                }.onFailure { AppLog.warn(LogCategory.APP, "merge address map failed", it.message.orEmpty()) }
+            }
+            return Incoming.Internal
         }
 
         if (!jwe.isNullOrEmpty()) {
@@ -2564,7 +2663,7 @@ class NetworkSession(
                 folderSlug = if (type == "netmail") existing?.folderSlug else null,
             ),
         )
-        return Incoming.Stored
+        return Incoming.Stored(existing == null)
     }
 
     private suspend fun handlePubkeyRequest(
@@ -3122,6 +3221,10 @@ class NetworkSession(
     companion object {
         const val NETMAIL_ECHO = "__netmail__"
         private const val META_DELIVERED_IDS = "pending_delivered_ids"
+        private const val META_NOTIFICATION_MODE = "notification_mode"
+        private const val META_NOTIFICATION_INTERVAL_MINUTES = "notification_interval_minutes"
+        private const val META_NOTIFICATION_POLL_SECONDS = "notification_poll_seconds"
+        private const val META_LAST_NOTIFICATION_CHECK = "last_notification_check"
         private const val META_CLIENT_ACKS = "pending_client_acks"
         private const val META_PENDING_CLIENT_APPENDS = "pending_client_appends"
         private const val CLIENT_APPENDS_VERSION = 2

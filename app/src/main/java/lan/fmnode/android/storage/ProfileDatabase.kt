@@ -47,6 +47,10 @@ data class MessageEntity(
     val receivedAt: Long,
     val versionsJson: String? = null,
     val folderSlug: String? = null,
+    /** When a system notification was shown for this message. */
+    val notifiedAt: Long? = null,
+    /** When the message was fully visible in the feed (null = unread). */
+    val readAt: Long? = null,
 )
 
 /** A local blog: stored only in this network profile, never sent to the node. */
@@ -88,6 +92,19 @@ data class PubkeyEntity(
     val updatedAt: Long,
     /** ML-KEM-768 public key (base64, standard alphabet); null for legacy peers. */
     val kemPublicKeyB64: String? = null,
+)
+
+/** Per-echo local notification rule (per network profile DB). */
+@Entity(tableName = "notification_rules")
+data class NotificationRuleEntity(
+    @PrimaryKey val echoName: String,
+    val enabled: Boolean = true,
+    val anyMessage: Boolean = false,
+    val toMe: Boolean = true,
+    val myThreads: Boolean = true,
+    /** JSON array of {address,name,thumbprint}. */
+    val fromUsersJson: String = "[]",
+    val updatedAt: Long = 0,
 )
 
 /** Queued outgoing message (raw data, signed at send time). */
@@ -149,6 +166,7 @@ data class MessageRow(
     val versionsJson: String?,
     val senderName: String?,
     val folderSlug: String?,
+    val readAt: Long? = null,
 )
 
 /** Unread counter of one echo. */
@@ -200,7 +218,8 @@ interface MessageDao {
         SELECT m.messageId AS messageId, m.echoName AS echoName, m.type AS type,
                m.senderAddress AS senderAddress, m.recipientAddress AS recipientAddress,
                m.timestamp AS timestamp, m.dataJson AS dataJson, m.jws AS jws, m.jwe AS jwe,
-               m.versionsJson AS versionsJson, m.folderSlug AS folderSlug, n.name AS senderName
+               m.versionsJson AS versionsJson, m.folderSlug AS folderSlug, m.readAt AS readAt,
+               n.name AS senderName
         FROM messages m
         LEFT JOIN names n ON n.address = m.senderAddress
         WHERE m.echoName = :echo
@@ -214,7 +233,8 @@ interface MessageDao {
         SELECT m.messageId AS messageId, m.echoName AS echoName, m.type AS type,
                m.senderAddress AS senderAddress, m.recipientAddress AS recipientAddress,
                m.timestamp AS timestamp, m.dataJson AS dataJson, m.jws AS jws, m.jwe AS jwe,
-               m.versionsJson AS versionsJson, m.folderSlug AS folderSlug, n.name AS senderName
+               m.versionsJson AS versionsJson, m.folderSlug AS folderSlug, m.readAt AS readAt,
+               n.name AS senderName
         FROM messages m
         LEFT JOIN names n ON n.address = m.senderAddress
         WHERE LOWER(m.dataJson) LIKE '%' || LOWER(:query) || '%'
@@ -231,7 +251,8 @@ interface MessageDao {
         SELECT m.messageId AS messageId, m.echoName AS echoName, m.type AS type,
                m.senderAddress AS senderAddress, m.recipientAddress AS recipientAddress,
                m.timestamp AS timestamp, m.dataJson AS dataJson, m.jws AS jws, m.jwe AS jwe,
-               m.versionsJson AS versionsJson, m.folderSlug AS folderSlug, n.name AS senderName
+               m.versionsJson AS versionsJson, m.folderSlug AS folderSlug, m.readAt AS readAt,
+               n.name AS senderName
         FROM messages m
         LEFT JOIN names n ON n.address = m.senderAddress
         WHERE m.type IN ('vote', 'election', 'excommunicate', 'change_policy',
@@ -247,7 +268,7 @@ interface MessageDao {
         SELECT m.echoName AS echoName, COUNT(*) AS count
         FROM messages m
         JOIN echoes e ON e.name = m.echoName
-        WHERE e.subscribed = 1 AND m.timestamp > e.lastReadTimestamp AND m.senderAddress != :me
+        WHERE e.subscribed = 1 AND m.readAt IS NULL AND m.senderAddress != :me
         GROUP BY m.echoName
         """,
     )
@@ -284,14 +305,30 @@ interface MessageDao {
     @Query("SELECT * FROM messages WHERE echoName = :echo AND messageId = :messageId")
     suspend fun getByEchoAndId(echo: String, messageId: String): MessageEntity?
 
+    @Query("UPDATE messages SET notifiedAt = :at WHERE echoName = :echo AND messageId = :messageId")
+    suspend fun markNotified(echo: String, messageId: String, at: Long)
+
+    @Query("UPDATE messages SET senderAddress = :newAddress WHERE senderAddress = :oldAddress")
+    suspend fun renameSender(oldAddress: String, newAddress: String)
+
+    @Query("UPDATE messages SET recipientAddress = :newAddress WHERE recipientAddress = :oldAddress")
+    suspend fun renameRecipient(oldAddress: String, newAddress: String)
+
     @Query(
         "SELECT COUNT(*) FROM messages WHERE echoName = :echo AND timestamp > :since " +
             "AND senderAddress != :me",
     )
     fun observeUnread(echo: String, since: Long, me: String): Flow<Int>
 
-    @Query("SELECT COUNT(*) FROM messages WHERE echoName = '__netmail__' AND timestamp > :since AND senderAddress != :me")
-    fun observeUnreadNetmail(since: Long, me: String): Flow<Int>
+    @Query("SELECT COUNT(*) FROM messages WHERE echoName = '__netmail__' AND readAt IS NULL AND senderAddress != :me")
+    fun observeUnreadNetmail(me: String): Flow<Int>
+
+    /** Marks fully visible messages of [echoName] as read (own messages excluded). */
+    @Query(
+        "UPDATE messages SET readAt = :at WHERE echoName = :echoName " +
+            "AND messageId IN (:ids) AND readAt IS NULL AND senderAddress != :me",
+    )
+    suspend fun markRead(echoName: String, ids: List<String>, at: Long, me: String)
 
     @Query(
         "UPDATE messages SET dataJson = :dataJson, versionsJson = :versionsJson, " +
@@ -334,6 +371,9 @@ interface PubkeyDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(pubkey: PubkeyEntity)
+
+    @Query("UPDATE OR REPLACE pubkey_cache SET address = :newAddress WHERE address = :oldAddress")
+    suspend fun renameAddress(oldAddress: String, newAddress: String)
 }
 
 @Dao
@@ -359,6 +399,9 @@ interface OutboxDao {
 
     @Query("UPDATE outbox SET echoName = :newName WHERE echoName = :oldName")
     suspend fun renameEcho(oldName: String, newName: String)
+
+    @Query("UPDATE outbox SET recipientAddress = :newAddress WHERE recipientAddress = :oldAddress")
+    suspend fun renameRecipient(oldAddress: String, newAddress: String)
 }
 
 @Dao
@@ -369,8 +412,14 @@ interface NameDao {
     @Query("SELECT * FROM names")
     suspend fun getAll(): List<NameEntity>
 
+    @Query("SELECT * FROM names ORDER BY name, address")
+    fun observeAll(): Flow<List<NameEntity>>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(name: NameEntity)
+
+    @Query("UPDATE OR REPLACE names SET address = :newAddress WHERE address = :oldAddress")
+    suspend fun renameAddress(oldAddress: String, newAddress: String)
 }
 
 @Dao
@@ -389,12 +438,33 @@ interface DraftDao {
 }
 
 @Dao
+interface NotificationRuleDao {
+    @Query("SELECT * FROM notification_rules")
+    suspend fun getAll(): List<NotificationRuleEntity>
+
+    @Query("SELECT * FROM notification_rules ORDER BY echoName")
+    fun observeAll(): Flow<List<NotificationRuleEntity>>
+
+    @Query("SELECT * FROM notification_rules WHERE echoName = :echoName")
+    suspend fun get(echoName: String): NotificationRuleEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(rule: NotificationRuleEntity)
+
+    @Query("UPDATE notification_rules SET echoName = :newName WHERE echoName = :oldName")
+    suspend fun renameEcho(oldName: String, newName: String)
+}
+
+@Dao
 interface ContactDao {
     @Query("SELECT * FROM contacts ORDER BY name, address")
     fun observeAll(): Flow<List<ContactEntity>>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(contact: ContactEntity)
+
+    @Query("UPDATE OR REPLACE contacts SET address = :newAddress WHERE address = :oldAddress")
+    suspend fun renameAddress(oldAddress: String, newAddress: String)
 
     @Query("DELETE FROM contacts WHERE address = :address")
     suspend fun delete(address: String)
@@ -488,8 +558,9 @@ interface MetaDao {
         BlogEntity::class,
         BlogPostEntity::class,
         NetmailFolderEntity::class,
+        NotificationRuleEntity::class,
     ],
-    version = 5,
+    version = 7,
     exportSchema = true,
 )
 abstract class ProfileDatabase : RoomDatabase() {
@@ -504,6 +575,7 @@ abstract class ProfileDatabase : RoomDatabase() {
     abstract fun blogDao(): BlogDao
     abstract fun blogPostDao(): BlogPostDao
     abstract fun netmailFolderDao(): NetmailFolderDao
+    abstract fun notificationRuleDao(): NotificationRuleDao
 
     companion object {
         /** Adds drafts, contacts and the message edit history (v1 -> v2). */
@@ -579,6 +651,40 @@ abstract class ProfileDatabase : RoomDatabase() {
         val MIGRATION_4_5 = object : androidx.room.migration.Migration(4, 5) {
             override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
                 db.execSQL("ALTER TABLE pubkey_cache ADD COLUMN kemPublicKeyB64 TEXT")
+            }
+        }
+
+        /**
+         * Per-message read state (#72): messages become read only when they are
+         * fully visible in the feed. Existing messages at or before the old
+         * per-echo lastReadTimestamp are backfilled as read; netmail history is
+         * treated as read to avoid an unread flood after upgrade.
+         */
+        val MIGRATION_6_7 = object : androidx.room.migration.Migration(6, 7) {
+            override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE messages ADD COLUMN readAt INTEGER")
+                db.execSQL(
+                    "UPDATE messages SET readAt = timestamp " +
+                        "WHERE echoName = '__netmail__' OR NOT EXISTS (" +
+                        "SELECT 1 FROM echoes e WHERE e.name = messages.echoName " +
+                        "AND messages.timestamp > e.lastReadTimestamp)",
+                )
+            }
+        }
+
+        /** Local per-echo notification rules and the notification ledger. */
+        val MIGRATION_5_6 = object : androidx.room.migration.Migration(5, 6) {
+            override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE messages ADD COLUMN notifiedAt INTEGER")
+                // Existing history must not produce a notification flood.
+                db.execSQL("UPDATE messages SET notifiedAt = 0")
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS notification_rules (" +
+                        "echoName TEXT NOT NULL PRIMARY KEY, enabled INTEGER NOT NULL DEFAULT 1, " +
+                        "anyMessage INTEGER NOT NULL DEFAULT 0, toMe INTEGER NOT NULL DEFAULT 1, " +
+                        "myThreads INTEGER NOT NULL DEFAULT 1, fromUsersJson TEXT NOT NULL DEFAULT '[]', " +
+                        "updatedAt INTEGER NOT NULL DEFAULT 0)",
+                )
             }
         }
     }

@@ -3,12 +3,15 @@ package lan.fmnode.android.ui
 import androidx.annotation.StringRes
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
@@ -31,6 +34,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -39,6 +43,10 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.foundation.Image
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import lan.fmnode.android.R
 import lan.fmnode.android.crypto.Encoding
 import lan.fmnode.android.network.ClientRefillStatus
@@ -47,6 +55,7 @@ import lan.fmnode.android.network.NetworkSession
 import lan.fmnode.android.network.NetworkSnapshot
 import lan.fmnode.android.network.nodeKEMPublicKeyFromPolicyJson
 import lan.fmnode.android.network.ProxyKind
+import lan.fmnode.android.notifications.UnifiedPushStatus
 import lan.fmnode.android.network.ProxyMode
 import lan.fmnode.android.storage.ProfileEntity
 
@@ -92,13 +101,28 @@ data class ClientSyncCallbacks(
     val onDeleteContainer: (String) -> Unit = {},
 )
 
+/** Local Android notification mode and interval controls. */
+data class NotificationSettingsCallbacks(
+    val mode: String = "active",
+    val intervalMinutes: Int = 15,
+    val pollSeconds: Int = 60,
+    val onMode: (String) -> Unit = {},
+    val onIntervalMinutes: (Int) -> Unit = {},
+    val onPollSeconds: (Int) -> Unit = {},
+    val unifiedPush: UnifiedPushStatus = UnifiedPushStatus(),
+    val onEnableUnifiedPush: () -> Unit = {},
+    val onDisableUnifiedPush: () -> Unit = {},
+    val onRetryUnifiedPush: () -> Unit = {},
+)
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SettingsScreen(
     profile: ProfileEntity?,
     /** Network name from the accepted policy; shown instead of the node URL. */
     networkName: String = "",
-    onDeleteNetwork: () -> Unit,
+    /** Opens the Networks screen where networks are added/selected/deleted (#75). */
+    onOpenNetworks: () -> Unit = {},
     onEchoes: () -> Unit,
     onNetmail: () -> Unit,
     /** Opens the combined export/import page (#57). */
@@ -113,6 +137,7 @@ fun SettingsScreen(
     voucherError: UiError?,
     onDismissVoucher: () -> Unit,
     onOpenDisplayName: () -> Unit = {},
+    notifications: NotificationSettingsCallbacks = NotificationSettingsCallbacks(),
     tagline: String = "",
     showTearline: Boolean = false,
     onTagline: (String) -> Unit = {},
@@ -142,12 +167,13 @@ fun SettingsScreen(
     clientSync: ClientSyncCallbacks = ClientSyncCallbacks(),
     onLock: () -> Unit,
     onLogout: () -> Unit,
+    onBack: () -> Unit = {},
 ) {
     var showLockDialog by remember { mutableStateOf(false) }
     var showInviteDialog by remember { mutableStateOf(false) }
     if (voucherCode != null && profile != null) {
         InviteQrDialog(
-            url = inviteUrl(profile) + "&voucher=" + voucherCode,
+            url = inviteUrl(profile, voucherCode),
             onDismiss = onDismissVoucher,
         )
     }
@@ -167,11 +193,20 @@ fun SettingsScreen(
         topBar = {
             CenterAlignedTopAppBar(
                 title = { Text(stringResource(R.string.settings_tab)) },
-                actions = { AppMenu(onLock = onLock, onLogout = onLogout) },
+                navigationIcon = {
+                    IconButton(onClick = onBack) {
+                        Icon(
+                            Icons.AutoMirrored.Filled.ArrowBack,
+                            contentDescription = stringResource(R.string.back),
+                        )
+                    }
+                },
             )
         },
         bottomBar = {
-            MainBottomBar(AppScreen.Settings, onEchoes = onEchoes, onNetmail = onNetmail, onSettings = {})
+            if (profile != null) {
+                MainBottomBar(AppScreen.Settings, onEchoes = onEchoes, onNetmail = onNetmail, onSettings = {})
+            }
         },
     ) { padding ->
         Column(
@@ -182,7 +217,18 @@ fun SettingsScreen(
                 .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            if (profile == null) return@Column
+            // Global settings (proxy, diagnostics) work without keys or a
+            // network: they are stored outside the encrypted vault.
+            if (profile == null) {
+                NetworkSettingsCard(
+                    state = networkSettings.proxy,
+                    callbacks = networkSettings,
+                )
+                OutlinedButton(onClick = onOpenLogs, modifier = Modifier.fillMaxWidth()) {
+                    Text(stringResource(R.string.logs_title))
+                }
+                return@Column
+            }
 
             Card(Modifier.fillMaxWidth()) {
                 Column(Modifier.fillMaxWidth().padding(16.dp)) {
@@ -240,8 +286,31 @@ fun SettingsScreen(
             OutlinedButton(onClick = onOpenDataTransfer, modifier = Modifier.fillMaxWidth()) {
                 Text(stringResource(R.string.data_transfer_title))
             }
-            OutlinedButton(onClick = { showInviteDialog = true }, modifier = Modifier.fillMaxWidth()) {
+            OutlinedButton(onClick = onOpenNetworks, modifier = Modifier.fillMaxWidth()) {
+                Text(stringResource(R.string.networks_title))
+            }
+            OutlinedButton(
+                onClick = {
+                    if (voucherEnabled) {
+                        // A voucher-enabled node refuses a plain invite with
+                        // 502 camouflage: create a fresh voucher and show it in
+                        // the QR code right away.
+                        onCreateVoucher()
+                    } else {
+                        showInviteDialog = true
+                    }
+                },
+                enabled = !voucherLoading,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
                 Text(stringResource(R.string.show_invite_qr))
+            }
+            if (voucherEnabled) {
+                Text(
+                    text = stringResource(R.string.invite_qr_voucher_hint),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
             // Keys of other users only arrive in a pubkey_response, so a netmail
             // to an unknown recipient stays in the outbox unless we ask for it.
@@ -280,6 +349,7 @@ fun SettingsScreen(
                 state = networkSettings.proxy,
                 callbacks = networkSettings,
             )
+            NotificationSettingsCard(notifications)
             ClientSyncCard(clientSync)
             Card(Modifier.fillMaxWidth()) {
                 Column(Modifier.fillMaxWidth().padding(16.dp)) {
@@ -496,9 +566,6 @@ fun SettingsScreen(
                     Text(stringResource(R.string.admin_title))
                 }
             }
-            TextButton(onClick = onDeleteNetwork, modifier = Modifier.fillMaxWidth()) {
-                Text(stringResource(R.string.delete_network), color = MaterialTheme.colorScheme.error)
-            }
         }
     }
 }
@@ -517,20 +584,8 @@ private fun voucherTypeRes(type: String): Int = when (type) {
     else -> R.string.voucher_type_invite
 }
 
-private fun inviteUrl(profile: ProfileEntity): String {
-    val pubkey = runCatching {
-        Encoding.base64UrlEncode(Encoding.base64Decode(profile.publicKeyB64))
-    }.getOrDefault("")
-    val kem = nodeKEMPublicKeyFromPolicyJson(profile.policyJson)
-        ?.let { Encoding.base64UrlEncode(it) }
-    val separator = if (profile.appUrl.contains("?")) "&" else "?"
-    return buildString {
-        append(profile.appUrl)
-        if (pubkey.isNotEmpty()) append(separator).append("pubkey=").append(pubkey)
-        if (!kem.isNullOrEmpty()) append('&').append("kem=").append(kem)
-        if (profile.address.isNotBlank()) append('&').append("address=").append(profile.address)
-    }
-}
+private fun inviteUrl(profile: ProfileEntity, voucher: String? = null): String =
+    lan.fmnode.android.network.buildInviteUrl(profile, voucher)
 
 @Composable
 private fun InviteQrDialog(url: String, onDismiss: () -> Unit) {
@@ -589,6 +644,142 @@ internal fun ExportPasswordDialog(
 
 private fun shortClient(id: String): String =
     if (id.length > 8) id.take(8) + "…" else id
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun NotificationSettingsCard(callbacks: NotificationSettingsCallbacks) {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    var permissionGranted by remember {
+        mutableStateOf(
+            android.os.Build.VERSION.SDK_INT < 33 ||
+                context.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) ==
+                android.content.pm.PackageManager.PERMISSION_GRANTED,
+        )
+    }
+    Card(Modifier.fillMaxWidth()) {
+        Column(
+            Modifier.fillMaxWidth().padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                text = stringResource(R.string.notification_settings_title),
+                style = MaterialTheme.typography.labelLarge,
+            )
+            Text(
+                text = stringResource(R.string.notification_settings_hint),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            val modes = listOf(
+                "active" to R.string.notification_mode_active,
+                "periodic" to R.string.notification_mode_periodic,
+                "online" to R.string.notification_mode_online,
+                "off" to R.string.notification_mode_off,
+            )
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                modes.forEach { (value, label) ->
+                    FilterChip(
+                        selected = callbacks.mode == value,
+                        onClick = { callbacks.onMode(value) },
+                        label = { Text(stringResource(label), maxLines = 1, softWrap = false) },
+                    )
+                }
+            }
+            if (callbacks.mode == "periodic") {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(stringResource(R.string.notification_interval_minutes), modifier = Modifier.weight(1f))
+                    OutlinedTextField(
+                        value = callbacks.intervalMinutes.toString(),
+                        onValueChange = { it.filter(Char::isDigit).toIntOrNull()?.let(callbacks.onIntervalMinutes) },
+                        singleLine = true,
+                        modifier = Modifier.width(90.dp),
+                    )
+                }
+                Text(
+                    text = stringResource(R.string.notification_interval_hint),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            if (callbacks.mode == "online") {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(stringResource(R.string.notification_poll_seconds), modifier = Modifier.weight(1f))
+                    OutlinedTextField(
+                        value = callbacks.pollSeconds.toString(),
+                        onValueChange = { it.filter(Char::isDigit).toIntOrNull()?.let(callbacks.onPollSeconds) },
+                        singleLine = true,
+                        modifier = Modifier.width(90.dp),
+                    )
+                }
+            }
+            if (!permissionGranted && android.os.Build.VERSION.SDK_INT >= 33) {
+                OutlinedButton(onClick = {
+                    val activity = context as? android.app.Activity
+                    activity?.requestPermissions(
+                        arrayOf(android.Manifest.permission.POST_NOTIFICATIONS),
+                        4001,
+                    )
+                }) {
+                    Text(stringResource(R.string.notification_permission_button))
+                }
+            }
+            val up = callbacks.unifiedPush
+            Text(
+                text = stringResource(R.string.notification_unifiedpush_hint),
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            if (up.distributors.isEmpty()) {
+                Text(
+                    text = stringResource(R.string.notification_unifiedpush_no_distributor),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                )
+            } else {
+                Text(
+                    text = stringResource(
+                        R.string.notification_unifiedpush_distributor,
+                        up.savedDistributor ?: up.distributors.first(),
+                    ),
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+            up.endpoint?.let { endpoint ->
+                Text(
+                    text = stringResource(R.string.notification_unifiedpush_endpoint, endpoint.take(48) + if (endpoint.length > 48) "…" else ""),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            val nodeStatus = when (up.nodeStatus) {
+                "registered" -> stringResource(R.string.notification_unifiedpush_registered)
+                "pending" -> stringResource(R.string.notification_unifiedpush_pending)
+                "error" -> stringResource(R.string.notification_unifiedpush_error, up.error ?: "?")
+                else -> stringResource(R.string.notification_unifiedpush_not_connected)
+            }
+            Text(text = nodeStatus, style = MaterialTheme.typography.bodySmall)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (up.endpoint == null) {
+                    OutlinedButton(onClick = callbacks.onEnableUnifiedPush) {
+                        Text(stringResource(R.string.notification_unifiedpush_button))
+                    }
+                } else {
+                    OutlinedButton(onClick = callbacks.onDisableUnifiedPush) {
+                        Text(stringResource(R.string.notification_unifiedpush_disable))
+                    }
+                    if (up.nodeStatus != "registered") {
+                        OutlinedButton(onClick = callbacks.onRetryUnifiedPush) {
+                            Text(stringResource(R.string.notification_unifiedpush_retry))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
 
 @Composable
 private fun ClientSyncCard(callbacks: ClientSyncCallbacks) {

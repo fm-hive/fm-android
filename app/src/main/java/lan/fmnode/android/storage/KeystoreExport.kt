@@ -27,6 +27,10 @@ data class KeystoreExport(
     val encrypted: Boolean = true,
     /** fm-app unencrypted export writes this field instead of encryptedPrivateKey. */
     val privateKey: String? = null,
+    /** Android export extension: enough network info to import without a URL prompt. */
+    val appUrl: String? = null,
+    val apiUrl: String? = null,
+    val nodePublicKey: String? = null,
 )
 
 @Serializable
@@ -44,6 +48,14 @@ data class ImportedKeystore(
     val plainSeed: ByteArray?,
 )
 
+/** Optional network metadata of a keys (or full) export (Android extension). */
+data class KeysExportInfo(
+    val appUrl: String? = null,
+    val apiUrl: String? = null,
+    val nodeUrl: String? = null,
+    val nodePublicKey: String? = null,
+)
+
 /**
  * Encodes/decodes the fm-app keys export format, so backups made by the web
  * client can be imported and vice versa.
@@ -56,7 +68,14 @@ data class ImportedKeystore(
 object KeystoreExportCodec {
     private val json = Json { ignoreUnknownKeys = true }
 
-    fun encode(publicKey: ByteArray, encryptedSeed: EncryptedSeed, timestamp: Long = System.currentTimeMillis()): String {
+    fun encode(
+        publicKey: ByteArray,
+        encryptedSeed: EncryptedSeed,
+        timestamp: Long = System.currentTimeMillis(),
+        appUrl: String? = null,
+        apiUrl: String? = null,
+        nodePublicKey: String? = null,
+    ): String {
         val salt = encryptedSeed.salt.map { it.toInt() and 0xff }
         val iv = encryptedSeed.iv.map { it.toInt() and 0xff }
         val payload = KeystoreExport(
@@ -72,8 +91,53 @@ object KeystoreExportCodec {
             salt = salt,
             iterations = encryptedSeed.iterations,
             iv = iv,
+            appUrl = appUrl?.takeIf { it.isNotBlank() },
+            apiUrl = apiUrl?.takeIf { it.isNotBlank() },
+            nodePublicKey = nodePublicKey?.takeIf { it.isNotBlank() },
         )
         return json.encodeToString(KeystoreExport.serializer(), payload)
+    }
+
+    /** Network metadata carried by a keys or full export, when present. */
+    fun exportInfo(text: String): KeysExportInfo =
+        exportInfo(runCatching { json.parseToJsonElement(text) }.getOrNull())
+
+    fun exportInfo(root: JsonElement?): KeysExportInfo {
+        val obj = root as? JsonObject ?: return KeysExportInfo()
+        val keys = (obj["keys"] as? JsonObject) ?: obj
+        val settings = (obj["settings"] as? JsonObject)
+        fun first(vararg values: String?): String? =
+            values.firstOrNull { !it.isNullOrBlank() }?.trim()
+        val appUrl = first(
+            keys.str("appUrl"),
+            settings?.str("appUrl"),
+            obj.str("appUrl"),
+            settings?.obj("network")?.str("appUrl"),
+            settings?.obj("application")?.str("appUrl"),
+        )
+        val apiUrl = first(
+            keys.str("apiUrl"),
+            settings?.str("apiUrl"),
+            obj.str("apiUrl"),
+            settings?.obj("network")?.str("apiUrl"),
+            settings?.obj("application")?.str("apiUrl"),
+        )
+        val nodeUrl = first(
+            keys.str("nodeUrl"),
+            obj.str("nodeUrl"),
+            settings?.str("nodeUrl"),
+            appUrl,
+            apiUrl,
+            settings?.obj("network")?.str("nodeUrl"),
+            settings?.obj("application")?.str("nodeUrl"),
+        )
+        val nodePublicKey = first(keys.str("nodePublicKey"), obj.str("nodePublicKey"))
+        return KeysExportInfo(
+            appUrl = appUrl,
+            apiUrl = apiUrl,
+            nodeUrl = nodeUrl,
+            nodePublicKey = nodePublicKey,
+        )
     }
 
     fun decode(text: String): ImportedKeystore = decode(json.parseToJsonElement(text))
@@ -134,6 +198,8 @@ object KeystoreExportCodec {
 
     private fun JsonObject.str(name: String): String? =
         (this[name] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
+
+    private fun JsonObject.obj(name: String): JsonObject? = this[name] as? JsonObject
 
     private fun JsonObject.boolean(name: String): Boolean? =
         (this[name] as? JsonPrimitive)?.booleanOrNull

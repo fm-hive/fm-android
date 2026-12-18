@@ -92,4 +92,38 @@ class FullExportImportTest {
         val decoded = KeystoreExportCodec.decode(text)
         assertArrayEquals(seed, KeyVault.decrypt(requireNotNull(decoded.encryptedSeed), "secret-pass"))
     }
+
+    @Test
+    fun `a keys export carries the network url and node key`() {
+        val seed = CryptoService.generateSeed()
+        val nodeKey = CryptoService.publicKeyFromSeed(ByteArray(32) { 3 })
+        val nodeKeyB64 = Encoding.base64Encode(nodeKey)
+        val encrypted = KeyVault.encrypt(seed, "secret-pass")
+        val text = KeystoreExportCodec.encode(
+            publicKey = CryptoService.publicKeyFromSeed(seed),
+            encryptedSeed = encrypted,
+            appUrl = "https://node.example/app",
+            apiUrl = "https://node.example/api",
+            nodePublicKey = nodeKeyB64,
+        )
+
+        val info = KeystoreExportCodec.exportInfo(text)
+        assertEquals("https://node.example/app", info.appUrl)
+        assertEquals("https://node.example/api", info.apiUrl)
+        assertEquals(nodeKeyB64, info.nodePublicKey)
+        // New fields must not break decoding of the key material.
+        assertArrayEquals(seed, KeyVault.decrypt(requireNotNull(KeystoreExportCodec.decode(text).encryptedSeed), "secret-pass"))
+    }
+
+    @Test
+    fun `legacy keys export without network metadata still decodes`() {
+        val info = KeystoreExportCodec.exportInfo(FullExportFixtures.read(FullExportFixtures.KEYS_EXPORT))
+        assertNull(info.appUrl)
+        assertNull(info.apiUrl)
+        assertNull(info.nodePublicKey)
+
+        val fullInfo = KeystoreExportCodec.exportInfo(export())
+        assertEquals("https://fm.example.test/sdfglj54t05jslkfls/app", fullInfo.appUrl)
+        assertTrue(!fullInfo.nodePublicKey.isNullOrBlank())
+    }
 }

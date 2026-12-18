@@ -2,20 +2,21 @@ package lan.fmnode.android.crypto
 
 import java.math.BigInteger
 import java.security.SecureRandom
-import javax.crypto.Mac
-import javax.crypto.spec.SecretKeySpec
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.int
+import org.bouncycastle.crypto.digests.SHA256Digest
+import org.bouncycastle.crypto.generators.HKDFBytesGenerator
 import org.bouncycastle.crypto.kems.MLKEMExtractor
 import org.bouncycastle.crypto.kems.MLKEMGenerator
 import org.bouncycastle.crypto.modes.ChaCha20Poly1305
 import org.bouncycastle.crypto.params.AEADParameters
 import org.bouncycastle.crypto.params.Ed25519PrivateKeyParameters
 import org.bouncycastle.crypto.params.Ed25519PublicKeyParameters
+import org.bouncycastle.crypto.params.HKDFParameters
 import org.bouncycastle.crypto.params.KeyParameter
 import org.bouncycastle.crypto.params.MLKEMParameters
 import org.bouncycastle.crypto.params.MLKEMPrivateKeyParameters
@@ -87,31 +88,18 @@ object CryptoService {
         MLKEMPrivateKeyParameters(MLKEMParameters.ml_kem_768, deriveMlkemSeed(seed))
 
     /**
-     * HKDF-SHA256 (RFC 5869). A null/empty salt means HashLen zero bytes,
-     * matching Go's hkdf.Key and @noble/hashes.
+     * HKDF-SHA256 (RFC 5869) implemented with BouncyCastle's pure-Java
+     * generator. Java's JCA Mac provider differs on old Android releases
+     * (BlackBerry Key2 / Android 8.1), which broke JWE v2 key derivation.
+     * A null/empty salt means HashLen zero bytes, matching Go and @noble.
      */
     fun hkdfSha256(ikm: ByteArray, salt: ByteArray?, info: ByteArray, length: Int): ByteArray {
         require(length > 0 && length <= 255 * 32) { "invalid HKDF length: $length" }
-        val mac = Mac.getInstance("HmacSHA256")
         val actualSalt = if (salt == null || salt.isEmpty()) ByteArray(32) else salt
-        mac.init(SecretKeySpec(actualSalt, "HmacSHA256"))
-        val prk = mac.doFinal(ikm)
-        mac.init(SecretKeySpec(prk, "HmacSHA256"))
+        val generator = HKDFBytesGenerator(SHA256Digest())
+        generator.init(HKDFParameters(ikm, actualSalt, info))
         val out = ByteArray(length)
-        var previous = ByteArray(0)
-        var offset = 0
-        var counter = 1
-        while (offset < length) {
-            mac.reset()
-            mac.update(previous)
-            mac.update(info)
-            mac.update(counter.toByte())
-            previous = mac.doFinal()
-            val chunk = minOf(previous.size, length - offset)
-            System.arraycopy(previous, 0, out, offset, chunk)
-            offset += chunk
-            counter++
-        }
+        generator.generateBytes(out, 0, length)
         return out
     }
 
@@ -185,6 +173,20 @@ object CryptoService {
         val signingInput = "${parts[0]}.${parts[1]}"
         val signature = Encoding.base64UrlDecode(parts[2])
         return verify(publicKey, signature, signingInput.toByteArray(Charsets.US_ASCII))
+    }
+
+    /** Key thumbprint (kid) from the JWS header, without verifying it. */
+    fun jwsKid(token: String): String? {
+        val parts = token.split('.')
+        if (parts.size != 3) return null
+        return try {
+            val header = json.parseToJsonElement(
+                String(Encoding.base64UrlDecode(parts[0]), Charsets.UTF_8),
+            ).jsonObject
+            (header["kid"] as? kotlinx.serialization.json.JsonPrimitive)?.content?.takeIf { it.isNotBlank() }
+        } catch (_: Exception) {
+            null
+        }
     }
 
     /** Decodes the payload of a JWS without verifying it. */
@@ -329,6 +331,12 @@ object CryptoService {
         )
         return Encoding.base64UrlEncode(json.encodeToString(JweV2Container.serializer(), container).toByteArray(Charsets.UTF_8))
     }
+
+    /** Version of a JWE token without decrypting it (1 when absent). */
+    fun jweVersion(token: String): Int = runCatching {
+        val raw = String(Encoding.base64UrlDecode(token), Charsets.UTF_8)
+        json.parseToJsonElement(raw).jsonObject["v"]?.jsonPrimitive?.int ?: 1
+    }.getOrDefault(0)
 
     /**
      * Decrypts v1 and v2 containers. v2 needs the Ed25519 seed to reproduce

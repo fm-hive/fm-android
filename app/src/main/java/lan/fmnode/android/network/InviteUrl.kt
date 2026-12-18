@@ -1,6 +1,7 @@
 package lan.fmnode.android.network
 
 import lan.fmnode.android.crypto.Encoding
+import lan.fmnode.android.storage.ProfileEntity
 
 /**
  * Parsed QR invite:
@@ -91,4 +92,39 @@ object InviteParser {
 
     private fun decode(value: String): String =
         java.net.URLDecoder.decode(value, "UTF-8")
+}
+
+/** Node address derived from a user address: the last segment becomes 0. */
+fun nodeAddressFromUser(userAddress: String): String {
+    val parts = userAddress.split(':').toMutableList()
+    if (parts.size < 2) return ""
+    parts[parts.lastIndex] = "0"
+    return parts.joinToString(":")
+}
+
+/**
+ * Builds the node invite QR URL from a profile. The public key and KEM key
+ * belong to the NODE (profile.nodePublicKeyB64 and the signed policy), never
+ * the local user's key; the address is the node address.
+ */
+fun buildInviteUrl(profile: ProfileEntity, voucher: String? = null): String {
+    val pubkey = runCatching {
+        Encoding.base64UrlEncode(Encoding.base64Decode(profile.nodePublicKeyB64))
+    }.getOrDefault("")
+    val kem = nodeKEMPublicKeyFromPolicyJson(profile.policyJson)
+        ?.let { Encoding.base64UrlEncode(it) }
+    val address = nodeAddressFromUser(profile.address)
+    var separator = if (profile.appUrl.contains("?")) "&" else "?"
+    return buildString {
+        append(profile.appUrl)
+        fun param(name: String, value: String) {
+            if (value.isEmpty()) return
+            append(separator).append(name).append('=').append(value)
+            separator = "&"
+        }
+        param("pubkey", pubkey)
+        param("kem", kem.orEmpty())
+        param("address", address)
+        param("voucher", voucher.orEmpty())
+    }
 }
